@@ -14,15 +14,24 @@ metadata:
   labels: {{- include "gohookbridge.labels" . | nindent 4 }}
 rules:
 {{- if .Values.server.raft.tls.enabled }}
-# The auto-CA was removed (F14): the server no longer creates or updates
-# Secrets. It only reads its own pre-provisioned node-set Secret and the public
-# CA Secret, scoped by name.
+# The managed SecretBootstrapProvider is the only runtime writer of CA/keyring/
+# identity/bootstrap state, and the generation store may update only the
+# "generation" key. Both are scoped to the named managed bootstrap Secret; there
+# is no wildcard Secret access and no delete verb.
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames:
+  - {{ include "gohookbridge.raftBootstrapSecret" . | quote }}
+  verbs: ["get", "create", "update"]
+{{- if eq .Values.server.raft.tls.mode "manual" }}
+# Manual compatibility mode: the node-set and public CA Secrets are read-only.
 - apiGroups: [""]
   resources: ["secrets"]
   resourceNames:
   - {{ include "gohookbridge.serverTLSNodesSecret" . | quote }}
   - {{ include "gohookbridge.serverTLSCASecret" . | quote }}
   verbs: ["get"]
+{{- end }}
 {{- end }}
 {{- if $oidcRefs }}
 # Read the OIDC client_secret_ref Secrets at bootstrap. Scoped to the

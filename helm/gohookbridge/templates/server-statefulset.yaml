@@ -1,5 +1,6 @@
 {{- if .Values.server.enabled }}
 {{- include "gohookbridge.validateAuth" . }}
+{{- include "gohookbridge.validateRaft" . }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -11,6 +12,11 @@ spec:
   serviceName: {{ include "gohookbridge.fullname" . }}-server-headless
   replicas: {{ .Values.server.replicas }}
   podManagementPolicy: Parallel   # all pods start simultaneously for faster quorum
+  # Ordered RollingUpdate is the only supported rollout; there is no HPA.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "gohookbridge.name" . }}
@@ -106,66 +112,69 @@ spec:
         - {{ .Values.server.raft.performanceMultiplier | default 5.0 | printf "%.1f" | quote }}
         {{- if .Values.server.raft.tls.enabled }}
         - --raft-tls-enabled
-        {{- if gt (int .Values.server.replicas) 1 }}
-        # Multi-node: manual pre-provisioned per-pod certificates.
+        # The managed bootstrap Secret is the CA/keyring/identity source in
+        # in-band mode. Manual mode uses the mounted PEM files and keeps
+        # in-band rotation disabled.
+        - --raft-tls-ca-secret
+        - {{ include "gohookbridge.raftBootstrapSecret" . | quote }}
+        - --raft-tls-pki-mode
+        - {{ .Values.server.raft.tls.pkiMode | quote }}
+        - --raft-tls-ca-validity
+        - {{ .Values.server.raft.tls.caValidity | default "262800h" | quote }}
+        - --raft-tls-safety-margin
+        - {{ .Values.server.raft.tls.safetyMargin | default "168h" | quote }}
+        - --raft-tls-rotation-period
+        - {{ .Values.server.raft.tls.rotationPeriod | default "24h" | quote }}
+        - --raft-tls-rotation-check-interval
+        - {{ .Values.server.raft.tls.rotationCheckInterval | default "30s" | quote }}
+        - --raft-tls-reload-poll-interval
+        - {{ .Values.server.raft.tls.reloadPollInterval | default "5s" | quote }}
+        - --raft-tls-client-auth={{ .Values.server.raft.tls.clientAuth }}
+        {{- if eq .Values.server.raft.tls.mode "manual" }}
+        # Manual compatibility mode: pre-provisioned per-pod PEM files, shared
+        # CA only, in-band rotation disabled.
         - --raft-tls-ca-cert
         - /etc/gohookbridge/tls/ca.crt
         - --raft-tls-cert
         - /etc/gohookbridge/tls/tls.crt
         - --raft-tls-key
         - /etc/gohookbridge/tls/tls.key
+        - --raft-tls-keyring-rotation=false
+        {{- else }}
+        - --raft-tls-keyring-rotation={{ .Values.server.raft.tls.keyringRotation }}
         {{- end }}
         {{- end }}
         {{- if .Values.server.raft.recoveryMode }}
         - --raft-recovery-mode
         {{- end }}
-        - --raft-peers
-        - {{ include "gohookbridge.raftPeers" . | quote }}
+        - --raft-termination-grace-period
+        - {{ printf "%ds" (int .Values.server.terminationGracePeriodSeconds) | quote }}
         - --nats-port
         - "{{ .Values.server.natsPort }}"
-        {{- if eq (int .Values.server.replicas) 1 }}
-        - --nats-disable-cluster
-        {{- else }}
+        # Cluster membership is live: the server derives NATS routes from the
+        # same desired StatefulSet replicas as Raft, so replicas-only scaling
+        # never leaves fan-out split or permanently disabled.
         - --nats-cluster-port
         - "{{ .Values.server.natsClusterPort }}"
-        - --nats-routes
-        - {{ include "gohookbridge.natsRoutes" . | quote }}
         # Every node must advertise the same NATS cluster name, otherwise
         # route connections are rejected with "Cluster Name Conflict" and
         # webhook fan-out stays local to each pod.
         - --nats-cluster-name
         - {{ .Values.server.natsClusterName | default (include "gohookbridge.fullname" .) | quote }}
-        {{- if .Values.server.raft.tls.enabled }}
-        - --nats-cluster-tls-ca
-        - /etc/gohookbridge/tls/ca.crt
-        - --nats-cluster-tls-cert
-        - /etc/gohookbridge/tls/tls.crt
-        - --nats-cluster-tls-key
-        - /etc/gohookbridge/tls/tls.key
-        {{- end }}
         {{- if .Values.server.nats.clusterAuth.username }}
         - --nats-cluster-username
         - {{ .Values.server.nats.clusterAuth.username | quote }}
         - --nats-cluster-password
         - $(NATS_CLUSTER_PASSWORD)
         {{- end }}
-        {{- end }}
         {{- if .Values.server.bootstrap.enabled }}
         - --bootstrap-config-file
         - /etc/gohookbridge/bootstrap.yaml
         {{- end }}
-        {{- if .Values.encryption.kek.existingSecret }}
+        # Every StatefulSet replica, including the initial replica 1, uses the
+        # same shared KEK so replicated records are always decryptable.
         - --at-rest-key-file
-        - /etc/gohookbridge/kek/key.json
-        {{- end }}
-        {{- if and .Values.server.raft.tls.enabled (gt (int .Values.server.replicas) 1) }}
-        # Multi-node: the internal listener serves HTTPS from the same per-pod
-        # certificate so leader forwarding can authenticate with mTLS (F13).
-        - --tls-cert
-        - /etc/gohookbridge/tls/tls.crt
-        - --tls-key
-        - /etc/gohookbridge/tls/tls.key
-        {{- end }}
+        - /etc/gohookbridge/kek/{{ .Values.encryption.kek.key | default "key.json" }}
         ports:
         - name: http
           containerPort: {{ .Values.server.port }}
@@ -187,18 +196,15 @@ spec:
         lifecycle:
           preStop:
             exec:
-              command:
-                - /bin/sh
-                - -c
-                - |
-                  kill -TERM 1
-                  sleep 2
+              # Signal only: the application performs the bounded Raft drain.
+              # No sleep, LeaveCluster, or second membership operation.
+              command: ["/bin/sh", "-c", "kill -TERM 1"]
         {{- with .Values.server.probes }}
         startupProbe:
           httpGet:
             path: {{ .startup.httpGet.path }}
             port: {{ .startup.httpGet.port }}
-            {{- if and $.Values.server.raft.tls.enabled (gt (int $.Values.server.replicas) 1) }}
+            {{- if $.Values.server.raft.tls.enabled }}
             scheme: HTTPS
             {{- end }}
           initialDelaySeconds: 10
@@ -209,7 +215,7 @@ spec:
           httpGet:
             path: {{ .readiness.httpGet.path }}
             port: {{ .readiness.httpGet.port }}
-            {{- if and $.Values.server.raft.tls.enabled (gt (int $.Values.server.replicas) 1) }}
+            {{- if $.Values.server.raft.tls.enabled }}
             scheme: HTTPS
             {{- end }}
           initialDelaySeconds: 5
@@ -220,7 +226,7 @@ spec:
           httpGet:
             path: {{ .liveness.httpGet.path }}
             port: {{ .liveness.httpGet.port }}
-            {{- if and $.Values.server.raft.tls.enabled (gt (int $.Values.server.replicas) 1) }}
+            {{- if $.Values.server.raft.tls.enabled }}
             scheme: HTTPS
             {{- end }}
           initialDelaySeconds: 30
@@ -239,7 +245,7 @@ spec:
           subPath: bootstrap.yaml
           readOnly: true
         {{- end }}
-        {{- if and .Values.server.raft.tls.enabled (gt (int .Values.server.replicas) 1) }}
+        {{- if eq .Values.server.raft.tls.mode "manual" }}
         # Per-pod certificate material from the shared node-set Secret: each
         # pod projects only its own <ordinal>.crt/.key plus the public CA.
         - name: server-tls
@@ -255,11 +261,9 @@ spec:
           subPath: ca.crt
           readOnly: true
         {{- end }}
-        {{- if .Values.encryption.kek.existingSecret }}
         - name: kek
           mountPath: /etc/gohookbridge/kek
           readOnly: true
-        {{- end }}
         {{- with .Values.server.resources }}
         resources:
           {{- toYaml . | nindent 10 }}
@@ -272,16 +276,14 @@ spec:
         secret:
           secretName: {{ include "gohookbridge.fullname" . }}-bootstrap
       {{- end }}
-      {{- if and .Values.server.raft.tls.enabled (gt (int .Values.server.replicas) 1) }}
+      {{- if eq .Values.server.raft.tls.mode "manual" }}
       - name: server-tls
         secret:
           secretName: {{ include "gohookbridge.serverTLSNodesSecret" . }}
       {{- end }}
-      {{- if .Values.encryption.kek.existingSecret }}
       - name: kek
         secret:
-          secretName: {{ .Values.encryption.kek.existingSecret }}
-      {{- end }}
+          secretName: {{ include "gohookbridge.kekSecretName" . }}
   volumeClaimTemplates:
   - metadata:
       name: raft-data

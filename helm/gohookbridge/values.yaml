@@ -35,23 +35,41 @@ server:
     # keyed off the StatefulSet's spec.replicas) and does not need this.
     recoveryMode: false
     tls:
-      # mTLS for the Raft transport, NATS cluster routes, and leader forwarding
-      # (multi-node default). Production multi-node uses pre-provisioned
-      # per-node certificates created by scripts/generate-raft-certs.sh — the
-      # shared auto-CA was removed.
+      # mTLS for the Raft transport, NATS cluster routes, and leader forwarding.
+      # StatefulSet lifecycle REQUIRES TLS: plaintext StatefulSets are not
+      # supported.
       enabled: true
-      # Name of the pre-created CA Secret (ca.crt only; public). Empty defaults
-      # to "<fullname>-server-tls-ca".
+      # in-band: the managed Secret bootstrap provider owns CA/keyring material
+      #          and (optionally) in-band rotation.
+      # manual:  pre-provisioned per-pod certificates created by
+      #          scripts/generate-raft-certs.sh (compatibility mode).
+      mode: in-band
+      # self-signed for new installs; existing upgrades must explicitly pin
+      # shared-ca before rolling.
+      pkiMode: self-signed
+      # Manual public CA Secret (ca.crt only). Used only with mode=manual.
       caSecret: ""
-      # Name of the pre-created node-set Secret containing ca.crt plus
-      # "<ordinal>.crt"/"<ordinal>.key". Empty defaults to
-      # "<fullname>-server-tls-nodes". Each pod projects only its own files via
-      # subPathExpr. See .opencode/plans §3.3.5 (open decision A).
+      # Manual per-pod PEM Secret (ca.crt + <ordinal>.crt/.key). Used only with
+      # mode=manual.
       nodesSecret: ""
-      # Informational: certificate validity/renewal windows used by the
+      # Managed bootstrap/keyring Secret written by the server. Empty defaults
+      # to "<fullname>-server-raft-keyring".
+      bootstrapSecret: ""
+      # Informational: certificate validity/renewal windows used by the manual
       # generator and rotation script.
       validityDays: 365
       renewalDays: 30
+      # Managed CA validity (goca clamps the effective lifetime to 3650 days).
+      caValidity: "262800h"
+      # Re-issue the leaf this long before expiry; must be shorter than
+      # --raft-tls-validity.
+      safetyMargin: "168h"
+      # In-band keyring rotation. Migration values MUST pin false explicitly;
+      # manual mode always renders false.
+      keyringRotation: true
+      rotationPeriod: "24h"
+      rotationCheckInterval: "30s"
+      reloadPollInterval: "5s"
       # Require and verify peer client certificates.
       clientAuth: true
   nats:
@@ -118,8 +136,9 @@ server:
   service:
     type: ClusterIP
     port: 3333
-  # Pod termination grace period: allows the server to transfer Raft
-  # leadership before exiting.
+  # Pod termination grace period. The application reserves 10s for HTTP/process
+  # cleanup and drains Raft within the remainder; the value is rendered both as
+  # the kubelet grace period and as --raft-termination-grace-period.
   terminationGracePeriodSeconds: 60
   # PodDisruptionBudget keeps a quorum floor during voluntary disruptions.
   # Rendered only when replicas > 1 (a minAvailable of 2 with a single replica
@@ -170,11 +189,14 @@ encryption:
   publicKey: ""
   privateKey: ""
   existingSecret: ""
-  # kek.existingSecret names a pre-created Secret holding the at-rest key file
-  # (key.json) mounted at /etc/gohookbridge/kek and passed via
-  # --at-rest-key-file. Empty disables at-rest encryption configuration.
+  # Shared at-rest KEK for every StatefulSet replica (including the initial
+  # replica 1). One shared key is mandatory so a scale-up cannot produce
+  # undecryptable replicated records. The chart generates and preserves a
+  # stable Secret by default; existingSecret wins when set.
   kek:
-    existingSecret: ""
+    createSecret: true
+    secretName: ""                # default <fullname>-at-rest
+    existingSecret: ""            # wins over createSecret when set
     key: key.json
 
 # NetworkPolicy: default-deny ingress for the release's pods with explicit

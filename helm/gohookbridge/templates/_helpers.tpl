@@ -1,35 +1,52 @@
 {{/*
-Raft peers string: "server-0=server-0.<headless>.<ns>.svc.<domain>:6001,..."
-(DNS names, cluster-domain aware). Static fallback; the dnsPeerResolver is
-authoritative when the StatefulSet/headless flags are set.
+Managed bootstrap/keyring Secret written by the server. Empty defaults to
+"<fullname>-server-raft-keyring".
 */}}
-{{- define "gohookbridge.raftPeers" -}}
-{{- $name := include "gohookbridge.fullname" . -}}
-{{- $ns := .Release.Namespace -}}
-{{- $replicas := int .Values.server.replicas -}}
-{{- $domain := .Values.server.raft.clusterDomain | default "cluster.local" -}}
-{{- range $i := until $replicas -}}
-{{- if $i }},{{ end -}}
-{{- $host := printf "%s-server-%d.%s-server-headless.%s.svc" $name $i $name $ns -}}
-{{- if $domain }}{{- $host = printf "%s.%s" $host $domain }}{{ end -}}
-{{ $name }}-server-{{ $i }}={{ $host }}:{{ $.Values.server.raftPort }}
+{{- define "gohookbridge.raftBootstrapSecret" -}}
+{{- .Values.server.raft.tls.bootstrapSecret | default (printf "%s-server-raft-keyring" (include "gohookbridge.fullname" .)) -}}
+{{- end }}
+
+{{/*
+Shared at-rest KEK Secret name: existingSecret wins, else secretName, else
+"<fullname>-at-rest".
+*/}}
+{{- define "gohookbridge.kekSecretName" -}}
+{{- if .Values.encryption.kek.existingSecret -}}
+{{- .Values.encryption.kek.existingSecret -}}
+{{- else -}}
+{{- .Values.encryption.kek.secretName | default (printf "%s-at-rest" (include "gohookbridge.fullname" .)) -}}
 {{- end -}}
 {{- end }}
 
 {{/*
-NATS routes string: "nats://server-0.<headless>.<ns>.svc.<domain>:6222,..."
-(cluster-domain aware).
+Validate Raft/StatefulSet lifecycle values. Fails the render before any
+cluster change when TLS, PKI mode, KEK, replicas, or grace is invalid.
 */}}
-{{- define "gohookbridge.natsRoutes" -}}
-{{- $name := include "gohookbridge.fullname" . -}}
-{{- $ns := .Release.Namespace -}}
+{{- define "gohookbridge.validateRaft" -}}
+{{- $tls := .Values.server.raft.tls -}}
+{{- if not $tls.enabled -}}
+{{- fail "server.raft.tls.enabled must be true: plaintext StatefulSet lifecycle is not supported" -}}
+{{- end -}}
+{{- if not (has $tls.mode (list "in-band" "manual")) -}}
+{{- fail (printf "server.raft.tls.mode must be in-band or manual, got %q" $tls.mode) -}}
+{{- end -}}
+{{- if not (has $tls.pkiMode (list "self-signed" "shared-ca")) -}}
+{{- fail (printf "server.raft.tls.pkiMode must be self-signed or shared-ca, got %q" $tls.pkiMode) -}}
+{{- end -}}
+{{- if and (eq $tls.mode "manual") (ne $tls.pkiMode "shared-ca") -}}
+{{- fail "server.raft.tls.mode=manual requires pkiMode=shared-ca" -}}
+{{- end -}}
+{{- $kek := .Values.encryption.kek -}}
+{{- if and (not $kek.existingSecret) (not $kek.createSecret) -}}
+{{- fail "server.raft requires a shared KEK: set encryption.kek.createSecret=true or encryption.kek.existingSecret" -}}
+{{- end -}}
 {{- $replicas := int .Values.server.replicas -}}
-{{- $domain := .Values.server.raft.clusterDomain | default "cluster.local" -}}
-{{- range $i := until $replicas -}}
-{{- if $i }},{{ end -}}
-{{- $host := printf "%s-server-%d.%s-server-headless.%s.svc" $name $i $name $ns -}}
-{{- if $domain }}{{- $host = printf "%s.%s" $host $domain }}{{ end -}}
-nats://{{ $host }}:{{ $.Values.server.natsClusterPort }}
+{{- if lt $replicas 1 -}}
+{{- fail (printf "server.replicas must be >= 1, got %d" $replicas) -}}
+{{- end -}}
+{{- $grace := int .Values.server.terminationGracePeriodSeconds -}}
+{{- if lt $grace 15 -}}
+{{- fail (printf "server.terminationGracePeriodSeconds must be >= 15, got %d" $grace) -}}
 {{- end -}}
 {{- end }}
 
