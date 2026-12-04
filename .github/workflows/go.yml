@@ -112,6 +112,7 @@ jobs:
 
       - name: Run Raft lifecycle matrix
         run: |
+          mkdir -p tmp
           VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"
           [ -z "$VERSION" ] && VERSION=dev
           dagger call -m ./dagger/gohookbridge raft-lifecycle --source . --version "$VERSION" > tmp/raft-lifecycle-report.md
