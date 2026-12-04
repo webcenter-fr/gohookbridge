@@ -166,6 +166,71 @@ func RenderHelmValues(repos ImageRepositories, version, channelID string) (strin
 	return string(rendered), nil
 }
 
+// raftLifecycleAdminPassword is the throwaway admin password of the ephemeral
+// lifecycle cluster (never used outside the disposable deployment).
+const raftLifecycleAdminPassword = "DaggerRaftLifecycle!2026" //nolint:gosec // G101 false positive: throwaway value.
+
+// RaftLifecycleHelmValues renders the three-replica managed-TLS values used by
+// the raft-lifecycle Dagger gate. pkiMode is "self-signed" or "shared-ca";
+// rotation is short so a run can observe STAGED/ACTIVE_DUAL/prune.
+func RaftLifecycleHelmValues(repos ImageRepositories, version, channelID, pkiMode string) (string, error) {
+	if pkiMode != "self-signed" && pkiMode != "shared-ca" {
+		return "", fmt.Errorf("invalid pkiMode %q", pkiMode)
+	}
+	values := map[string]any{
+		"fullnameOverride": e2eReleaseName,
+		"server": map[string]any{
+			"replicas": 3,
+			"image": map[string]any{
+				"repository": repos.Server,
+				"tag":        version,
+			},
+			"terminationGracePeriodSeconds": 60,
+			"raft": map[string]any{
+				"tls": map[string]any{
+					"enabled":               true,
+					"mode":                  "in-band",
+					"pkiMode":               pkiMode,
+					"keyringRotation":       true,
+					"rotationPeriod":        "20s",
+					"rotationCheckInterval": "1s",
+					"reloadPollInterval":    "1s",
+				},
+			},
+			"bootstrap": map[string]any{
+				"enabled": true,
+				"config": map[string]any{
+					"global": map[string]any{
+						"server": map[string]any{
+							"session_secret": smokeSessionSecret,
+							"cors_origin":    "*",
+							"max_body_size":  26214400,
+						},
+					},
+					"users": []map[string]any{{
+						"username": "admin",
+						"password": raftLifecycleAdminPassword,
+						"roles":    []string{"admin"},
+						"channels": []string{"*"},
+					}},
+					"channels": []map[string]any{{
+						"id":          channelID,
+						"description": "Raft lifecycle test channel",
+					}},
+				},
+			},
+		},
+	}
+	rendered, err := yaml.Marshal(values)
+	if err != nil {
+		return "", fmt.Errorf("marshal raft lifecycle values: %w", err)
+	}
+	return string(rendered), nil
+}
+
+// e2eReleaseName is the fixed release/fullname used by the ephemeral gates.
+const e2eReleaseName = "gohookbridge"
+
 // BuildReport assembles the final Markdown report from the given sections,
 // preserving their order. Pure: renders only each section's title and body,
 // so secret values must never be placed in a section.

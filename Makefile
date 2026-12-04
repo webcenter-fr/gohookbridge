@@ -50,6 +50,12 @@ test: web-build web-test
 test-integration:
 	@go test -tags integration ./tests/integration/...
 
+.PHONY: test-raft-lifecycle
+test-raft-lifecycle: ## canonical HA lifecycle gate (Dagger + pinned k3s)
+	@mkdir -p tmp
+	@VERSION=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'); [ -z "$$VERSION" ] && VERSION=dev; \
+	  dagger call -m dagger/gohookbridge raft-lifecycle --source . --version "$$VERSION" > tmp/raft-lifecycle-report.md
+
 .PHONY: stress
 stress: ## deterministic retention/load proof (F11)
 	@go test -tags integration -run 'TestRetainedBytesUnderBudget' -count=1 ./tests/integration/...
