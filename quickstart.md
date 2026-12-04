@@ -149,7 +149,7 @@ no credentials needed).
 
 ### High Availability with Helm (3 replicas)
 
-The chart defaults to `server.replicas: 3` and deploys the server as a StatefulSet with a headless Service, per-pod Raft PVCs, and deterministic `--raft-peers` / `--nats-routes` derived from the replica count. Each pod binds `0.0.0.0:6001` and advertises its pod FQDN (`--raft-advertise-addr`), with DNS discovery driven by `--raft-replicas` / `--raft-statefulset-name` / `--raft-headless-service` / `--raft-namespace`. Raft mTLS is enabled by default (`server.raft.tls.enabled: true`), with the internal CA shared through the `<fullname>-raft-ca` Secret. For a home/lab cluster, keep the environment-specific values in a gitignored `helm/gohookbridge/values-home.yaml`:
+The chart defaults to `server.replicas: 3` and deploys the server as a StatefulSet with a headless Service and per-pod Raft PVCs. Each pod binds `0.0.0.0:6001`, advertises its pod FQDN (`--raft-advertise-addr`), and derives both Raft desired peers and NATS routes from live `StatefulSet.spec.replicas` (`--raft-statefulset-name` / `--raft-headless-service` / `--raft-namespace`). There are no replica-derived static `--raft-peers`/`--nats-routes` args. Raft TLS is mandatory (`server.raft.tls.enabled: true`) and new installs use managed self-signed TLS with one managed bootstrap/keyring Secret. For a home/lab cluster, keep the environment-specific values in a gitignored `helm/gohookbridge/values-home.yaml`:
 
 ```yaml
 fullnameOverride: gohookbridge
@@ -185,37 +185,23 @@ helm upgrade --install gohookbridge ./helm/gohookbridge \
 helm template gohookbridge ./helm/gohookbridge \
   --namespace gohookbridge \
   --values helm/gohookbridge/values-home.yaml \
-  | grep -A1 'raft-advertise-addr\|raft-peers\|raft-replicas\|raft-tls-ca-secret\|nats-routes\|path: /readyz\|path: /startup'
+  | grep -A1 'raft-advertise-addr\|raft-replicas\|raft-tls-ca-secret\|raft-tls-pki-mode\|raft-termination-grace-period\|path: /readyz\|path: /startup'
 ```
 
 Each pod gets its own Raft data volume via `volumeClaimTemplates`. Scaling the StatefulSet up or down (for example 3→2 or back) is reconciled by the leader's join loop, which only adds peers whose pod DNS currently resolves. Scaling all the way down to **one** replica is special: Raft can never commit the membership change that removes the two lost voters (no quorum), so the surviving ordinal-0 pod waits for `--raft-leader-wait-timeout`, verifies `spec.replicas == 1` through the Kubernetes API, restarts once, and forces the configuration to itself with `RecoverCluster` (replicated config is preserved). A recovery bumps a cluster *generation* kept in the raft CA Secret; when the other pods return they notice the new generation, clear their now-stale configuration, and rejoin, so scaling back to 3 re-adds them automatically. The chart grants the server ServiceAccount `get`/`update` on the CA Secret and `get` on its StatefulSet for these checks (`server.raft.tls.enabled`). If the cluster instead loses quorum *without* an explicit scale-down (for example two PVCs are deleted at once), delete the PVCs and use `--set server.raft.recoveryMode=true` as described below.
 
 #### Migrating an existing cluster to DNS discovery
 
-Older deployments stored resolved pod IPs in the Raft configuration, which
-cannot be rewritten without quorum. Migrate once with a fresh bootstrap
-(config data is re-created from `bootstrap.yaml`; webhooks are ephemeral):
+> **Do not scale to zero or delete PVCs to migrate.** That destroys at-rest data
+> and is not a supported upgrade path. Current releases derive membership from
+> live `StatefulSet.spec.replicas`, so pod restarts self-heal through DNS
+> re-resolution and membership reconciliation without resetting storage.
 
-```shell
-export KUBECONFIG=/home/user/.kube/home
-# 1. Stop the old cluster to prevent split-brain while resetting.
-kubectl scale statefulset gohookbridge-server -n gohookbridge --replicas=0
-# 2. Delete per-pod PVCs to clear the stale all-peers/IP config.
-kubectl delete pvc -n gohookbridge -l app.kubernetes.io/component=server
-# 3. Re-deploy with recovery mode (clears any residual raft state on first boot).
-helm upgrade --install gohookbridge ./helm/gohookbridge \
-  --namespace gohookbridge --values helm/gohookbridge/values-home.yaml \
-  --set server.raft.recoveryMode=true
-# 4. Verify leader election on ordinal 0 and followers joining.
-kubectl logs -n gohookbridge gohookbridge-server-0 | grep -i 'raft'
-# 5. Remove recovery mode for steady state (config now stores DNS names).
-helm upgrade --install gohookbridge ./helm/gohookbridge \
-  --namespace gohookbridge --values helm/gohookbridge/values-home.yaml \
-  --set server.raft.recoveryMode=false
-```
-
-After migration, pod restarts self-heal via DNS re-resolution and membership
-reconciliation — no further recovery mode is needed.
+Existing manual-certificate installs migrate one pod at a time through the
+managed Secret, keeping the same CA, and only then optionally move to
+self-signed. Follow the exact preconditions, import/rollback commands, and
+verification steps in [docs/raft-operations.md](docs/raft-operations.md). Never
+delete a PVC as a rollback shortcut.
 
 ### Server and client (Helm)
 
@@ -276,11 +262,12 @@ spec:
         - --raft-leader-wait-timeout=60s
         - --raft-performance-multiplier=5.0
         - --raft-tls-enabled
-        - --raft-tls-ca-secret=gohookbridge-raft-ca
-        - --raft-peers=gohookbridge-server-0=gohookbridge-server-0.gohookbridge-server:6001,gohookbridge-server-1=gohookbridge-server-1.gohookbridge-server:6001,gohookbridge-server-2=gohookbridge-server-2.gohookbridge-server:6001
+        - --raft-tls-ca-secret=gohookbridge-server-raft-keyring
+        - --raft-tls-pki-mode=self-signed
+        - --raft-termination-grace-period=60s
+        - --at-rest-key-file=/etc/gohookbridge/kek/key.json
         - --nats-port=4222
         - --nats-cluster-port=6222
-        - --nats-routes=nats://gohookbridge-server-0.gohookbridge-server:6222,nats://gohookbridge-server-1.gohookbridge-server:6222,nats://gohookbridge-server-2.gohookbridge-server:6222
         - --bootstrap-config-file=/etc/gohookbridge/bootstrap.yaml
         env:
         - name: POD_NAME

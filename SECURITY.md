@@ -497,7 +497,7 @@ Secrets.
 - Run Raft transport on private network interfaces only
 - Firewall the Raft port (`--raft-bind-addr`) to cluster nodes only
 - The Raft data directory (`--raft-dir`) contains all configuration including secrets — protect with filesystem permissions (`0700`)
-- In multi-node clusters, prefer DNS discovery (`--raft-statefulset-name` / `--raft-headless-service`) or specify Raft peers via `--raft-peers` on all nodes
+- In multi-node clusters, always set the full StatefulSet discovery tuple (`--raft-statefulset-name` / `--raft-headless-service` / `--raft-namespace`); live `spec.replicas` is authoritative. Static `--raft-peers` is only for non-StatefulSet deployments and is rejected together with StatefulSet discovery.
 - The CA Secret (`--raft-tls-ca-secret`) contains the internal CA private key — restrict access with RBAC and do not export it
 
 ## NATS Cluster Security
@@ -532,6 +532,7 @@ This section documents the controls added by the `fix/security-audit-remediation
 change set. It supersedes any conflicting statement above.
 
 ### Authorization and identity (F01, F02, F03, F34, F35)
+
 - Authorization is **principal-based**: `RequireAuth` resolves the signed
   session to a stored user and stores it in the request context. Handlers never
   authorize on a display-only username.
@@ -551,6 +552,7 @@ change set. It supersedes any conflicting statement above.
   survives) and multi-record writes are applied in a single Bolt transaction.
 
 ### Configuration and secret handling (F08, F09)
+
 - Update endpoints use pointer-semantics DTOs: a missing field is preserved, an
   explicit zero clears it. Identity/provenance/token/mode fields are never read
   from the body.
@@ -563,6 +565,7 @@ change set. It supersedes any conflicting statement above.
   404 and a missing signature secret into 503.
 
 ### Cryptography (F32)
+
 - Server-side AES-256-GCM binds the channel as AAD
   (`gohookbridge.channel.<id>`); NaCl envelopes are version 2 and seal
   `context || 0x00 || plaintext`. Version 1 (context-free) envelopes remain
@@ -578,6 +581,7 @@ change set. It supersedes any conflicting statement above.
   for decryption. KMS/etcd-level encryption remains an operator/cloud item.
 
 ### Network and peer trust (F05, F06, F07, F13, F14, F18, F28)
+
 - The chart renders a release-scoped `NetworkPolicy` (default-deny + explicit
   allow rules) when `networkPolicy.enabled=true`.
 - Internal ingress is fail-closed: `server.ingress.private=true` requires an
@@ -589,11 +593,18 @@ change set. It supersedes any conflicting statement above.
 - Leader forwarding uses mutual TLS (client cert + CA pool via `go-raft/transport`
   `FileWatcher` + `DynamicTLSProvider`); inbound `X-Gohookbridge-Leader-Forwarded`
   markers are stripped.
-- Multi-node uses **manual pre-provisioned per-node certificates** (offline CA,
-  `scripts/generate-raft-certs.sh` / `rotate-raft-certs.sh`); the shared auto-CA
-  and its namespace-wide Secret write RBAC were removed. The CA private key
-  never enters the cluster. A local self-signed CA remains for single-node/dev
-  only.
+- Multi-node StatefulSets use a **managed in-band CA/keyring** by default
+  (`mode=in-band`; new installs are self-signed, existing upgrades migrate
+  through SharedCA). Exactly one named bootstrap Secret
+  (`<fullname>-server-raft-keyring`) is written by the server, with RBAC scoped
+  to `get`/`create`/`update` on that Secret only (no wildcard, no `delete`).
+  The CA private key and keyring are stored in that Secret; keyring private
+  material is sealed with the shared at-rest KEK, and diagnostics/logs never
+  expose Secret contents, PEM bodies, tokens, or keyring JSON. Manual
+  pre-provisioned certificates remain a compatibility mode
+  (`mode=manual`, `pkiMode=shared-ca`, `keyringRotation=false`); its node/CA
+  Secrets are read-only. See `docs/raft-operations.md` for migration,
+  rollback, and recovery boundaries.
 - Forwarded headers are honored only from configured `trusted_proxy_cidrs`,
   walking `X-Forwarded-For` right-to-left.
 - All workloads run non-root with `allowPrivilegeEscalation:false`,
@@ -606,8 +617,10 @@ change set. It supersedes any conflicting statement above.
   TTL drops below the `7d` safety margin (`pki.DefaultSafetyMargin`). The
   `FileWatcher` logs `WARN "tls file watcher: certificate expires soon"` on every
   poll tick once `time.Until(NotAfter) < 7d`.
-- **Single-node auto-CA (local or `--raft-tls-ca-secret`).** At startup
-  `pki.IssueOrReuseNodeCert` re-issues the node leaf within the `7d` margin. At
+- **Managed CA/keyring (`--raft-tls-ca-secret`, in-band mode).** The
+  `SecretBootstrapProvider` owns the CA and keyring; rotation is
+  STAGED→ACTIVE_DUAL→prune and the provider publishes recovery bundles after
+  commit. Single-node local development keeps the goca auto-CA path. At
   runtime `keyring.PhasedRotator` performs a Vault-style two-phase rotation of
   the active `shared-ca` and node leaf every `24h`; the CA private key is sealed
   in Raft via `storage.AESGCMKeeper`. A long-running pod therefore never expires.
@@ -624,6 +637,7 @@ change set. It supersedes any conflicting statement above.
   expiry.
 
 ### Sessions, throttling, budgets (F11, F12, F19, F21, F24, F25, F26)
+
 - Sessions carry a `sid` and `auth_epoch`; deleting a user, resetting a
   password, or changing roles bumps the epoch and revokes outstanding sessions.
 - Per-account login throttling is always on (429 after a configurable number of
@@ -640,6 +654,7 @@ change set. It supersedes any conflicting statement above.
   may be restricted with `allowed_endpoints`.
 
 ### Supply chain and artifacts (F04, F15, F16, F17, F23, F27, F29, F30, F31, F33)
+
 - `helm package` excludes secrets/local values/docs via `.helmignore`;
   `.dockerignore`/`.gitignore` exclude local-only configuration.
 - Bootstrap passwords are hashed before replication; the Raft log and snapshots

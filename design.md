@@ -147,11 +147,14 @@ sequenceDiagram
 Multi-node deployments follow a bootstrap saga ported from the reference
 implementation:
 
-1. **Peer discovery** (`raft_discovery.go`) — `NewPeerResolver` selects a
-   `staticPeerResolver` (`--raft-peers`), a `dnsPeerResolver`
-   (`--raft-statefulset-name` + `--raft-headless-service`), or a
-   `singleNodeResolver` (local dev). DNS discovery derives the ordered voter
-   list `<sts>-<i>.<headless>.<ns>.svc.<clusterDomain>`.
+1. **Peer discovery** (`raft_discovery.go` + `internal/server`) — on Kubernetes
+   the server wraps `k8s.DesiredPeerResolver` in `ObservedDesiredPeers`: every
+   read of live `StatefulSet.spec.replicas` is the single membership authority,
+   and an API error is returned to Raft, never interpreted as zero peers.
+   `NewPeerResolver` still provides the static (`--raft-peers`) and single-node
+   local-dev resolvers; static peers combined with StatefulSet discovery are
+   rejected. DNS discovery derives the ordered voter list
+   `<sts>-<i>.<headless>.<ns>.svc.<clusterDomain>`.
 2. **Ordinal-0-only bootstrap** — only the first resolved peer (ordinal 0)
    calls `raft.BootstrapCluster`, seeding **only itself**. Other nodes start
    with an empty configuration and join via the leader's `AddVoter`. Seeding
@@ -775,12 +778,12 @@ gohookbridge server \
   --raft-leader-wait-timeout 60s \
   --raft-performance-multiplier 5.0 \
   --raft-tls-enabled \
-  --raft-tls-ca-secret gohookbridge-raft-ca \
-  --raft-peers gohookbridge-server-0=gohookbridge-server-0.gohookbridge-server-headless.gohookbridge.svc.cluster.local:6001,... \
+  --raft-tls-ca-secret gohookbridge-server-raft-keyring \
+  --raft-tls-pki-mode self-signed \
+  --raft-tls-keyring-rotation=true \
+  --raft-termination-grace-period 60s \
   --nats-port 4222 \
   --nats-cluster-port 6222 \
-  --nats-routes nats://gohookbridge-server-0.gohookbridge-server-headless.gohookbridge.svc.cluster.local:6222,... \
-  --nats-buffer-ttl 1h \
   --nats-buffer-size 10000 \
   --bootstrap-config-file /etc/gohookbridge/bootstrap.yaml
 ```

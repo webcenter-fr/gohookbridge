@@ -721,11 +721,16 @@ On Kubernetes, prefer DNS discovery over static peer addresses: pass
 advertises its stable pod FQDN; only ordinal 0 bootstraps, and the leader
 reconciles membership as pods scale up/down or restart with a new IP.
 
-Enable mTLS with `--raft-tls-enabled` and `--raft-tls-ca-secret <secret>`.
-Ordinal 0 mints the internal CA and shares it through the Secret; every node
-issues/reuses its own leaf certificate. The Helm chart enables this by default
-and grants the server ServiceAccount `create`/`get` on Secrets, plus `get` on
-its StatefulSet.
+Raft TLS is mandatory for the StatefulSet lifecycle. New Helm installs use a
+managed self-signed CA by default (`server.raft.tls.pkiMode=self-signed`), with
+the CA/keyring/cluster identity stored and sealed in one managed bootstrap
+Secret (`<fullname>-server-raft-keyring`). The server ServiceAccount gets
+`get`/`create`/`update` on that one Secret and `get` on its StatefulSet; there
+is no wildcard Secret access and no `delete` verb. Existing manual-certificate
+installs keep working with `mode=manual`/`pkiMode=shared-ca` and move to the
+managed SharedCA through the documented migration. See
+[docs/raft-operations.md](docs/raft-operations.md) for migration, rollback,
+recovery boundaries, and alerts.
 
 Scaling the StatefulSet to one replica is recovered automatically: without
 quorum the survivor cannot commit the removal of the lost voters, so after
