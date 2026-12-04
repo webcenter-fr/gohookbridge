@@ -539,7 +539,15 @@ Channels with `access_mode: token` require an access token on `POST /{channel}` 
 | `--raft-tls-dir` | `<raft-dir>/tls` | Directory for Raft TLS material |
 | `--raft-tls-validity` | `8760h` | Validity of the Raft leaf certificate |
 | `--raft-tls-client-auth` | `true` | Require and verify peer client certificates |
-| `--raft-tls-ca-cert` / `--raft-tls-cert` / `--raft-tls-key` | | Manual CA/leaf certificate files |
+| `--raft-tls-pki-mode` | `""` | Empty preserves `shared-ca`; otherwise `shared-ca` or `self-signed` |
+| `--raft-tls-ca-validity` | `262800h` | Managed CA validity (goca caps at 10 years) |
+| `--raft-tls-safety-margin` | `168h` | Leaf re-issue margin; shorter than leaf validity |
+| `--raft-tls-keyring-rotation` | auto | True for managed TLS, false for manual certificates |
+| `--raft-tls-rotation-period` | `24h` | In-band keyring rotation cadence |
+| `--raft-tls-rotation-check-interval` | `30s` | Rotation due check; no greater than the period |
+| `--raft-tls-reload-poll-interval` | `5s` | Manual PEM hot-reload poll |
+| `--raft-termination-grace-period` | `60s` | Total grace; >=15s, reserves 10s cleanup |
+| `--raft-tls-ca-cert` / `--raft-tls-cert` / `--raft-tls-key` | | Manual CA/leaf certificate files (compatibility mode) |
 | `--bootstrap-config-file` | | Path to bootstrap YAML/JSON config file (read once when FSM is empty) |
 
 #### NATS Flags
