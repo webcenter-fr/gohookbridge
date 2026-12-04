@@ -5,12 +5,11 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"strings"
 	"testing"
@@ -21,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -34,7 +34,10 @@ const (
 type e2eCluster struct {
 	t         *testing.T
 	client    kubernetes.Interface
+	restCfg   *rest.Config
 	namespace string
+	apiBase   string // kube-apiserver base URL (e.g. https://k3s:6443)
+	port      string // server container port behind the pod proxy
 }
 
 type raftStatus struct {
@@ -65,7 +68,14 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	assert.NilError(t, err)
 	client, err := kubernetes.NewForConfig(cfg)
 	assert.NilError(t, err)
-	cluster := &e2eCluster{t: t, client: client, namespace: e2eNamespace}
+	cluster := &e2eCluster{
+		t:         t,
+		client:    client,
+		restCfg:   cfg,
+		namespace: e2eNamespace,
+		apiBase:   strings.TrimSuffix(cfg.Host, "/"),
+		port:      "3333",
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
@@ -126,13 +136,13 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	base := cluster.baseURL(pods[0])
 	readyReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/readyz", nil)
 	assert.NilError(t, err)
-	resp, err := cluster.insecureClient().Do(readyReq)
+	resp, err := cluster.podProxyClient().Do(readyReq)
 	assert.NilError(t, err)
 	assert.Equal(t, resp.StatusCode, http.StatusOK)
 	_ = resp.Body.Close()
 	uiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/", nil)
 	assert.NilError(t, err)
-	ui, err := cluster.insecureClient().Do(uiReq)
+	ui, err := cluster.podProxyClient().Do(uiReq)
 	assert.NilError(t, err)
 	body, _ := io.ReadAll(ui.Body)
 	_ = ui.Body.Close()
@@ -237,23 +247,52 @@ func (c *e2eCluster) restartPod(ctx context.Context, name string) {
 
 func (c *e2eCluster) baseURL(pod corev1.Pod) string {
 	c.t.Helper()
-	return "https://" + net.JoinHostPort(pod.Status.PodIP, "3333")
+	// Route through the kube-apiserver pod proxy. The runner container has
+	// API access but no route into the k3s pod CIDR, so direct pod-IP dials
+	// fail with "no route to host"; the proxy preserves per-pod addressing.
+	return fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s:%s/proxy",
+		c.apiBase, c.namespace, pod.Name, c.port)
 }
 
-func (c *e2eCluster) insecureClient() *http.Client {
-	return &http.Client{
-		Timeout: 15 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{
-			// #nosec G402 -- the ephemeral test cluster uses a managed
-			// self-signed certificate; the test only talks to pod IPs.
-			InsecureSkipVerify: true,
-		}},
+// podProxyClient builds an HTTP client for the kube-apiserver pod-proxy URLs:
+// the transport carries the kubeconfig's credentials (client certificate or
+// bearer token) because the proxy path is an authenticated API request, and a
+// fresh cookie jar keeps the app session cookie between login and status
+// calls on the same client.
+func (c *e2eCluster) podProxyClient() *http.Client {
+	c.t.Helper()
+	rt, err := rest.TransportFor(c.restCfg)
+	if err != nil {
+		c.t.Fatalf("build apiserver transport: %v", err)
 	}
+	if token := c.restCfg.BearerToken; token != "" {
+		rt = bearerRoundTripper{rt: rt, token: token}
+	}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		c.t.Fatalf("build cookie jar: %v", err)
+	}
+	return &http.Client{Timeout: 15 * time.Second, Transport: rt, Jar: jar}
+}
+
+// bearerRoundTripper adds the bearer token the plain http.Client would not
+// otherwise send.
+type bearerRoundTripper struct {
+	rt    http.RoundTripper
+	token string
+}
+
+func (b bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("Authorization") == "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+b.token)
+	}
+	return b.rt.RoundTrip(req)
 }
 
 func (c *e2eCluster) login(ctx context.Context, base string) *http.Client {
 	c.t.Helper()
-	client := c.insecureClient()
+	client := c.podProxyClient()
 	body, err := json.Marshal(map[string]string{"username": e2eAdminUser, "password": e2eAdminPassword})
 	assert.NilError(c.t, err)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/auth/login", bytes.NewReader(body))

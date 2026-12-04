@@ -142,5 +142,18 @@ func combinedOutput(ctx context.Context, container *dagger.Container) (string, e
 	stderr, stderrErr := container.Stderr(ctx)
 	out := strings.TrimSpace(stdout + stderr + errSuffix(stdoutErr) + errSuffix(stderrErr))
 	_, err := container.Sync(ctx)
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	// The execs above use Expect: ReturnTypeAny, so a non-zero exit does not
+	// fail Sync; honor the real exit code or the gate reports PASSED for a
+	// failing command (the same discipline validate.go applies).
+	code, codeErr := container.ExitCode(ctx)
+	if codeErr != nil {
+		return out, codeErr
+	}
+	if code != 0 {
+		return out, fmt.Errorf("exit code %d", code)
+	}
+	return out, nil
 }
