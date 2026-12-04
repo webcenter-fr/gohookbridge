@@ -96,15 +96,15 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	cluster.waitPodsReady(ctx, 1)
 	cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 1)
 	one := cluster.waitPodsReady(ctx, 1)[0]
-	assert.Equal(t, len(cluster.status(ctx, one).Members), 1, "scale-down must commit a single voter")
+	assert.Equal(t, len(cluster.waitForMembers(ctx, one, 1).Members), 1, "scale-down must commit a single voter")
 
 	cluster.scale(ctx, 3)
 	cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 3)
 	pods = cluster.waitPodsReady(ctx, 3)
+	baseline := cluster.waitForMembers(ctx, pods[0], 3)
 	for _, pod := range pods {
-		status := cluster.status(ctx, pod)
-		assert.Equal(t, len(status.Members), 3, "%s did not converge to three members after scale-up", pod.Name)
-		assert.Equal(t, status.ClusterID, cluster.status(ctx, pods[0]).ClusterID)
+		status := cluster.waitForMembers(ctx, pod, 3)
+		assert.Equal(t, status.ClusterID, baseline.ClusterID, "%s must share the cluster identity after scale-up", pod.Name)
 	}
 
 	// Restart the leader and a follower; membership and identity stay stable.
@@ -224,6 +224,30 @@ func (c *e2eCluster) waitPodsReady(ctx context.Context, want int) []corev1.Pod {
 	c.dumpLogs(ctx)
 	c.t.Fatalf("expected %d Ready server pods", want)
 	return nil
+}
+
+// waitForMembers polls one pod's committed configuration until it reports the
+// expected voter count. Membership converges through committed Raft
+// operations (one descending removal per reconciler pass), so an immediate
+// read after `kubectl scale` races the reconciler.
+func (c *e2eCluster) waitForMembers(ctx context.Context, pod corev1.Pod, want int) raftStatus {
+	c.t.Helper()
+	deadline := time.Now().Add(3 * time.Minute)
+	var status raftStatus
+	for time.Now().Before(deadline) {
+		status = c.status(ctx, pod)
+		if len(status.Members) == want {
+			return status
+		}
+		select {
+		case <-ctx.Done():
+			c.t.Fatalf("context cancelled waiting for %d members: %v", want, ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
+	}
+	c.dumpLogs(ctx)
+	c.t.Fatalf("membership did not converge to %d voters (last reported %d)", want, len(status.Members))
+	return status
 }
 
 func (c *e2eCluster) scale(ctx context.Context, replicas int32) {
