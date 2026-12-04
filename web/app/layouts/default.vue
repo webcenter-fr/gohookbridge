@@ -42,6 +42,7 @@ const menuItems = computed(() => {
       { label: 'Users', icon: 'i-lucide-users', value: 'admin-users', to: '/admin/users' },
       { label: 'RBAC', icon: 'i-lucide-shield-check', value: 'admin-rbac', to: '/admin/rbac' },
       { label: 'OIDC', icon: 'i-lucide-link', value: 'admin-oidc', to: '/admin/oidc' },
+      { label: 'Raft', icon: 'i-lucide-network', value: 'admin-raft', to: '/admin/raft' },
       { label: 'Banned IPs', icon: 'i-lucide-ban', value: 'admin-bans', to: '/admin/bans' },
     )
   }
@@ -60,6 +61,8 @@ function syncActiveKey() {
     activeKey.value = 'admin-rbac'
   } else if (path.startsWith('/admin/oidc')) {
     activeKey.value = 'admin-oidc'
+  } else if (path.startsWith('/admin/raft')) {
+    activeKey.value = 'admin-raft'
   } else if (path.startsWith('/admin/bans')) {
     activeKey.value = 'admin-bans'
   } else {
