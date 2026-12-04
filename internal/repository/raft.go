@@ -38,12 +38,9 @@ const AtRestAAD = "gohookbridge.at-rest.v1"
 
 // minTerminationGracePeriod is the smallest accepted total pod grace: at least
 // 5 seconds for the bounded drain plus 10 seconds reserved for HTTP/process
-// cleanup.
+// cleanup. The 10-second cleanup reserve itself lives with the shutdown
+// orchestration in internal/server (shutdownCleanupReserve).
 const minTerminationGracePeriod = 15 * time.Second
-
-// shutdownCleanupReserve is the portion of the termination grace period held
-// back for HTTP shutdown and process cleanup so drain can never consume the
-// whole kubelet deadline.
 
 // RaftPeer and PeerResolver are re-exported so callers do not need to import
 // go-raft/discovery directly.
