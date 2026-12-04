@@ -77,6 +77,15 @@ describe('RaftStatusView', () => {
     wrapper.unmount()
   })
 
+  it('renders the unknown sentinel instead of -1 desired replicas', async () => {
+    mockGetRaftStatus.mockResolvedValue(baseStatus({ desired_replicas: -1, members: [] }))
+    const wrapper = await mountSuspended(RaftStatusView)
+
+    expect(wrapper.text()).toContain('Desired replicas: unknown')
+    expect(wrapper.text()).not.toContain('Desired replicas: -1')
+    wrapper.unmount()
+  })
+
   it('renders ACTIVE_DUAL and drain state', async () => {
     mockGetRaftStatus.mockResolvedValue(baseStatus({
       keyring: {

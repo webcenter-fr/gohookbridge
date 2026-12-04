@@ -27,7 +27,7 @@
       <UCard>
         <template #header><span class="font-semibold">Membership</span></template>
         <p class="mt-0 text-(--ui-text-muted)">
-          Desired replicas: {{ status.desired_replicas }}
+          Desired replicas: {{ status.desired_replicas >= 0 ? status.desired_replicas : 'unknown' }}
           <span v-if="status.desired_generation"> · desired generation {{ status.desired_generation }}</span>
         </p>
         <p v-if="status.desired_read_error" class="text-(--ui-color-error-500)">
