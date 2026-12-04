@@ -68,7 +68,9 @@ StatefulSet, and no active manual rotation.
    ```
 
    The tool refuses to overwrite an existing managed Secret and prints no key
-   material. Do not delete or repurpose the manual node-set Secret yet.
+   material. `mode=manual` now fails closed at startup if this Secret is absent
+   or has no `ca.crt`/`ca.key`, so this step is mandatory. Do not delete or
+   repurpose the manual node-set Secret yet.
 
 2. **First upgrade (manual ownership, managed fencing):** set
    `server.raft.tls.mode=manual`, `pkiMode=shared-ca`,

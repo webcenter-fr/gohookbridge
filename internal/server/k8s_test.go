@@ -180,3 +180,30 @@ func TestDesiredPeerResolver(t *testing.T) {
 func forbiddenError() error {
 	return apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "raft-ca", nil)
 }
+
+func TestRequireImportedBootstrapSecret(t *testing.T) {
+	const ns, secret = "gohookbridge", "raft-bootstrap"
+	t.Run("missing Secret fails closed", func(t *testing.T) {
+		err := requireImportedBootstrapSecret(context.Background(), fake.NewSimpleClientset(), ns, secret)
+		assert.Assert(t, err != nil)
+		assert.ErrorContains(t, err, "import-raft-bootstrap-secret.sh")
+	})
+
+	t.Run("API error fails closed", func(t *testing.T) {
+		client := fake.NewSimpleClientset()
+		client.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, forbiddenError()
+		})
+		err := requireImportedBootstrapSecret(context.Background(), client, ns, secret)
+		assert.Assert(t, err != nil)
+		assert.ErrorContains(t, err, "read managed bootstrap Secret")
+	})
+
+	t.Run("existing Secret is accepted", func(t *testing.T) {
+		client := fake.NewSimpleClientset(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: secret, Namespace: ns},
+			Data:       map[string][]byte{"ca.crt": []byte("cert"), "ca.key": []byte("key")},
+		})
+		assert.NilError(t, requireImportedBootstrapSecret(context.Background(), client, ns, secret))
+	})
+}

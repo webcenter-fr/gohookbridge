@@ -294,6 +294,13 @@ func NewServer(c *cli.Context) (*Server, error) {
 		return nil, errors.New("raft StatefulSet discovery requires statefulset name, headless service, and namespace together")
 	}
 
+	manualTLS := c.String("raft-tls-ca-cert") != "" || c.String("raft-tls-cert") != "" || c.String("raft-tls-key") != ""
+	if statefulSetMode && manualTLS {
+		if err := requireImportedBootstrapSecret(ctx, clientset, namespace, c.String("raft-tls-ca-secret")); err != nil {
+			return nil, err
+		}
+	}
+
 	generationStore := newGenerationStore(clientset, namespace, c.String("raft-tls-ca-secret"))
 	var desiredPeers *repository.ObservedDesiredPeers
 	if statefulSetMode {

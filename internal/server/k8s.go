@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
+	"fmt"
 	"os"
 
 	"github.com/disaster37/go-raft/discovery"
 	raftk8s "github.com/disaster37/go-raft/k8s"
 	"github.com/urfave/cli/v2"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -53,4 +57,24 @@ func newDesiredPeerResolver(client kubernetes.Interface, namespace, statefulSet,
 		return nil
 	}
 	return raftk8s.NewDesiredPeerResolver(client, namespace, statefulSet, headless, clusterDomain, raftPort)
+}
+
+// requireImportedBootstrapSecret fails closed when manual TLS is configured
+// without the managed bootstrap Secret. Allowing the managed provider to claim
+// in that situation would mint a second CA and a misleading cluster identity.
+func requireImportedBootstrapSecret(ctx context.Context, client kubernetes.Interface, namespace, secret string) error {
+	if client == nil || namespace == "" || secret == "" {
+		return fmt.Errorf("manual TLS requires the imported managed bootstrap Secret %s/%s", namespace, secret)
+	}
+	imported, err := client.CoreV1().Secrets(namespace).Get(ctx, secret, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("manual TLS mode requires the managed bootstrap Secret %s/%s; run scripts/import-raft-bootstrap-secret.sh before upgrading", namespace, secret)
+		}
+		return fmt.Errorf("read managed bootstrap Secret %s/%s: %w", namespace, secret, err)
+	}
+	if len(imported.Data["ca.crt"]) == 0 || len(imported.Data["ca.key"]) == 0 {
+		return fmt.Errorf("managed bootstrap Secret %s/%s has no imported CA material; run scripts/import-raft-bootstrap-secret.sh", namespace, secret)
+	}
+	return nil
 }
