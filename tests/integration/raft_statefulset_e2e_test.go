@@ -291,34 +291,78 @@ func (c *e2eCluster) insecureClient() *http.Client {
 	}
 }
 
-func (c *e2eCluster) login(ctx context.Context, base string) *http.Client {
-	c.t.Helper()
+// login performs the dev-admin login and returns the authenticated client.
+// Transport-level errors are returned (not asserted) so callers can retry
+// through pod churn.
+func (c *e2eCluster) login(ctx context.Context, base string) (*http.Client, error) {
 	client := c.insecureClient()
 	body, err := json.Marshal(map[string]string{"username": e2eAdminUser, "password": e2eAdminPassword})
-	assert.NilError(c.t, err)
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/auth/login", bytes.NewReader(body))
-	assert.NilError(c.t, err)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
-	assert.NilError(c.t, err)
+	if err != nil {
+		return nil, err
+	}
 	defer resp.Body.Close()
-	assert.Equal(c.t, resp.StatusCode, http.StatusOK)
-	return client
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("login: unexpected status %d", resp.StatusCode)
+	}
+	return client, nil
 }
 
+// status fetches one pod's Raft status, retrying transient connection errors
+// with a bounded budget. The scale-down survivor may legitimately self-restart
+// into authorized single-node recovery while the matrix polls (see
+// docs/raft-operations.md), and removed pods disappear mid-churn; only a
+// persistent failure fails the matrix.
 func (c *e2eCluster) status(ctx context.Context, pod corev1.Pod) raftStatus {
 	c.t.Helper()
 	base := c.baseURL(pod)
-	client := c.login(ctx, base)
-	statusReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/raft/status", nil)
-	assert.NilError(c.t, err)
-	resp, err := client.Do(statusReq)
-	assert.NilError(c.t, err)
-	defer resp.Body.Close()
-	assert.Equal(c.t, resp.StatusCode, http.StatusOK)
-	var status raftStatus
-	assert.NilError(c.t, json.NewDecoder(resp.Body).Decode(&status))
-	return status
+	var lastErr error
+	deadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(deadline) {
+		client, loginErr := c.login(ctx, base)
+		if loginErr == nil {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/raft/status", nil)
+			if reqErr == nil {
+				resp, doErr := client.Do(req)
+				if doErr == nil {
+					if resp.StatusCode == http.StatusOK {
+						var status raftStatus
+						decodeErr := json.NewDecoder(resp.Body).Decode(&status)
+						_ = resp.Body.Close()
+						if decodeErr == nil {
+							return status
+						}
+						lastErr = decodeErr
+					} else {
+						_ = resp.Body.Close()
+						lastErr = fmt.Errorf("raft status: unexpected code %d", resp.StatusCode)
+					}
+				} else {
+					lastErr = doErr
+				}
+			} else {
+				lastErr = reqErr
+			}
+		} else {
+			lastErr = loginErr
+		}
+		select {
+		case <-ctx.Done():
+			c.t.Fatalf("context cancelled fetching %s status: %v (last: %v)", pod.Name, ctx.Err(), lastErr)
+		case <-time.After(2 * time.Second):
+		}
+	}
+	c.dumpLogs(ctx)
+	c.t.Fatalf("status of %s after retries: %v", pod.Name, lastErr)
+	return raftStatus{}
 }
 
 func (c *e2eCluster) dumpLogs(ctx context.Context) {
