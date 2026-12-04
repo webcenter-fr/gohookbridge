@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	goraft "github.com/disaster37/go-raft"
@@ -15,6 +17,8 @@ import (
 	"github.com/disaster37/go-raft/discovery"
 	goraftfsm "github.com/disaster37/go-raft/fsm"
 	raftk8s "github.com/disaster37/go-raft/k8s"
+	"github.com/disaster37/go-raft/keyring"
+	"github.com/disaster37/go-raft/observ"
 	"github.com/disaster37/go-raft/pki"
 	"github.com/disaster37/go-raft/storage"
 	"github.com/disaster37/go-raft/transport"
@@ -32,15 +36,36 @@ var _ domain.Repository = (*RaftStore)(nil)
 // ciphertext (F27).
 const AtRestAAD = "gohookbridge.at-rest.v1"
 
+// minTerminationGracePeriod is the smallest accepted total pod grace: at least
+// 5 seconds for the bounded drain plus 10 seconds reserved for HTTP/process
+// cleanup.
+const minTerminationGracePeriod = 15 * time.Second
+
+// shutdownCleanupReserve is the portion of the termination grace period held
+// back for HTTP shutdown and process cleanup so drain can never consume the
+// whole kubelet deadline.
+
 // RaftPeer and PeerResolver are re-exported so callers do not need to import
 // go-raft/discovery directly.
-type RaftPeer = discovery.Peer
-type PeerResolver = discovery.PeerResolver
+type (
+	RaftPeer     = discovery.Peer
+	PeerResolver = discovery.PeerResolver
+)
 
 type RaftStore struct {
-	node   *goraft.Node
-	fsm    *compatFSM
-	sealer storage.Sealer
+	node          *goraft.Node
+	fsm           *compatFSM
+	sealer        storage.Sealer
+	dir           string
+	generation    goraft.GenerationFencer
+	replicaReader goraft.ReplicaCountAuthorizer
+	desired       *ObservedDesiredPeers
+	keyringStore  keyring.Store
+
+	drainMu   sync.Mutex
+	draining  bool
+	drainMode string
+	drainErr  string
 }
 
 type RaftConfig struct {
@@ -60,12 +85,17 @@ type RaftConfig struct {
 	NoSnapshotRestore        bool
 	PerformanceMultiplier    float64
 	ApplyTimeout             time.Duration
+	LeaderWaitTimeout        time.Duration
+	TerminationGracePeriod   time.Duration
 	Resolver                 discovery.PeerResolver
+	DesiredPeers             discovery.DesiredPeerSource
 	CustomListener           net.Listener // optional pre-bound listener for race-free tests
 	TLSEnabled               bool
 	TLSDir                   string
+	PKIMode                  config.PKIMode
 	TLSValidity              time.Duration // 0 -> 8760h (365d) via config.ApplyDefaults
 	TLSSafetyMargin          time.Duration // 0 -> 7d (pki.DefaultSafetyMargin) via config.ApplyDefaults
+	CAValidity               time.Duration
 	TLSCACertPath            string
 	TLSCertPath              string
 	TLSKeyPath               string
@@ -81,10 +111,135 @@ type RaftConfig struct {
 	BootstrapProvider        pki.BootstrapProvider
 	GenerationFencer         goraft.GenerationFencer
 	ReplicaCountAuthorizer   goraft.ReplicaCountAuthorizer
-	Clientset                kubernetes.Interface // optional K8s client for single-node Secret CA bootstrap
+	Clientset                kubernetes.Interface // K8s client for managed bootstrap, discovery, fencing
 	AtRest                   storage.Sealer
 	AtRestKeyFile            string
-	AutopilotEnabled         *bool // nil = auto (enabled when multi-node, disabled when single-node)
+	AutopilotEnabled         *bool // nil = auto (enabled when multi-node/StatefulSet lifecycle, disabled otherwise)
+	OnKeyringInstalled       func(*keyring.TLSKeyring)
+	Metrics                  observ.MetricsCollector
+}
+
+// statefulSetLifecycle reports whether the full StatefulSet discovery tuple is
+// configured. Partial tuples are rejected by normalizeAndValidateRaftConfig.
+func statefulSetLifecycle(cfg *RaftConfig) bool {
+	return cfg.StatefulSetName != "" && cfg.HeadlessService != "" && cfg.Namespace != ""
+}
+
+// normalizeAndValidateRaftConfig normalizes intentional zero replicas for
+// existing Go/test callers and fails closed on every unsupported combination.
+// It must run before any defaulting that could mask an invalid tuple.
+func normalizeAndValidateRaftConfig(cfg *RaftConfig) error {
+	if cfg == nil {
+		return errors.New("raft config is nil")
+	}
+	if cfg.Replicas < 0 {
+		return fmt.Errorf("raft replicas must be >= 0, got %d", cfg.Replicas)
+	}
+	if cfg.Replicas == 0 {
+		cfg.Replicas = 1
+	}
+
+	stsFields := 0
+	for _, value := range []string{cfg.StatefulSetName, cfg.HeadlessService, cfg.Namespace} {
+		if value != "" {
+			stsFields++
+		}
+	}
+	if stsFields != 0 && stsFields != 3 {
+		return errors.New("raft StatefulSet discovery requires statefulset name, headless service, and namespace together")
+	}
+	lifecycle := stsFields == 3
+	if lifecycle && len(cfg.Peers) > 0 {
+		return errors.New("raft discovery is ambiguous: static peers and StatefulSet discovery are both configured")
+	}
+
+	switch cfg.PKIMode {
+	case "", config.PKIModeSharedCA, config.PKIModeSelfSigned:
+	default:
+		return fmt.Errorf("raft TLS PKI mode %q is not supported (use %q or %q)", cfg.PKIMode, config.PKIModeSharedCA, config.PKIModeSelfSigned)
+	}
+	if cfg.CAValidity < 0 {
+		return fmt.Errorf("raft TLS CA validity must be positive, got %s", cfg.CAValidity)
+	}
+	if cfg.LeaderWaitTimeout < 0 {
+		return fmt.Errorf("raft leader wait timeout must be positive, got %s", cfg.LeaderWaitTimeout)
+	}
+	if cfg.TerminationGracePeriod != 0 && cfg.TerminationGracePeriod < minTerminationGracePeriod {
+		return fmt.Errorf("raft termination grace period must be at least %s, got %s", minTerminationGracePeriod, cfg.TerminationGracePeriod)
+	}
+
+	manualPaths := 0
+	for _, path := range []string{cfg.TLSCACertPath, cfg.TLSCertPath, cfg.TLSKeyPath} {
+		if path != "" {
+			manualPaths++
+		}
+	}
+	manualTLS := manualPaths > 0
+	if manualPaths != 0 && manualPaths != 3 {
+		return errors.New("raft manual TLS requires ca certificate, leaf certificate, and key paths together")
+	}
+	if manualTLS && cfg.PKIMode == config.PKIModeSelfSigned {
+		return errors.New("raft manual certificates cannot be combined with self-signed PKI mode")
+	}
+
+	if lifecycle {
+		if !cfg.TLSEnabled {
+			return errors.New("raft StatefulSet lifecycle requires TLS")
+		}
+		if cfg.Clientset == nil {
+			return errors.New("raft StatefulSet lifecycle requires a Kubernetes clientset")
+		}
+		if cfg.TLSCASecret == "" {
+			return errors.New("raft StatefulSet lifecycle requires the managed bootstrap Secret name")
+		}
+		if cfg.DesiredPeers == nil {
+			return errors.New("raft StatefulSet lifecycle requires a live desired peer source")
+		}
+		if cfg.AtRest == nil && cfg.AtRestKeyFile == "" {
+			return errors.New("raft StatefulSet lifecycle requires a shared at-rest sealer")
+		}
+		if cfg.GenerationFencer == nil {
+			return errors.New("raft StatefulSet lifecycle requires the generation store")
+		}
+	}
+	return nil
+}
+
+// buildManagedBootstrapProvider constructs the single managed Secret provider
+// used for StatefulSet TLS (manual or managed) and for the historical
+// single-node Secret CA mode. It returns nil when the inputs are incomplete so
+// callers can keep local development and explicit manual TLS working.
+func buildManagedBootstrapProvider(cfg *RaftConfig, sealer storage.Sealer, pkiMode config.PKIMode, manualTLS bool) pki.BootstrapProvider {
+	if cfg == nil || !cfg.TLSEnabled || cfg.Clientset == nil || cfg.Namespace == "" || cfg.TLSCASecret == "" {
+		return nil
+	}
+	lifecycle := statefulSetLifecycle(cfg)
+	if !lifecycle && cfg.TLSCACertPath != "" {
+		return nil
+	}
+	tlsDir := cfg.TLSDir
+	if tlsDir == "" {
+		tlsDir = filepath.Join(cfg.Dir, "tls")
+	}
+	providerPKIMode := pkiMode
+	if manualTLS {
+		// Manual files supply the trust material; the provider supplies
+		// bootstrap/identity state only, so SharedCA is the compatible mode.
+		providerPKIMode = config.PKIModeSharedCA
+	}
+	return raftk8s.NewSecretBootstrapProvider(raftk8s.SecretBootstrapConfig{
+		Clientset:    cfg.Clientset,
+		Namespace:    cfg.Namespace,
+		SecretName:   cfg.TLSCASecret,
+		CABootstrap:  cfg.TLSCABootstrap,
+		CACommonName: "raft-ca",
+		Organization: "gohookbridge-raft",
+		CAValidity:   cfg.CAValidity,
+		PollTimeout:  cfg.TLSSecretPollTimeout,
+		CacheDir:     tlsDir,
+		PKIMode:      providerPKIMode,
+		Sealer:       sealer,
+	})
 }
 
 // NewRaftStore constructs and starts a go-raft Node wrapped as a
@@ -95,6 +250,10 @@ type RaftConfig struct {
 // leader's membership loop. The caller must call WaitForLeader before issuing
 // writes.
 func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
+	if err := normalizeAndValidateRaftConfig(&cfg); err != nil {
+		return nil, err
+	}
+
 	// Fill defaults matching gohookbridge.
 	if cfg.Dir == "" {
 		cfg.Dir = "./raft-data"
@@ -117,7 +276,8 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 		peerConfigs = append(peerConfigs, config.PeerConfig{ID: p.ID, Address: p.Address})
 	}
 
-	multiNode := cfg.Replicas > 1 || len(peerConfigs) > 1
+	lifecycle := statefulSetLifecycle(&cfg)
+	multiNode := cfg.Replicas > 1 || len(peerConfigs) > 1 || lifecycle
 	if cfg.Resolver != nil {
 		if resolved, err := cfg.Resolver.Resolve(); err == nil && len(resolved) > 1 {
 			multiNode = true
@@ -139,30 +299,42 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 		keyringRotation = *cfg.TLSKeyringRotation
 	}
 
+	pkiMode := cfg.PKIMode
+	if pkiMode == "" {
+		// Empty mode preserves the historical SharedCA behavior for upgrades;
+		// new Helm installs render self-signed explicitly.
+		pkiMode = config.PKIModeSharedCA
+	}
+
 	goraftCfg := config.FromGohookbridgeFlags(config.GohookbridgeFlags{
-		Dir:                   cfg.Dir,
-		NodeID:                cfg.NodeID,
-		BindAddr:              cfg.BindAddr,
-		AdvertiseAddr:         cfg.AdvertiseAddr,
-		Peers:                 peerConfigs,
-		Replicas:              cfg.Replicas,
-		StatefulSetName:       cfg.StatefulSetName,
-		HeadlessService:       cfg.HeadlessService,
-		Namespace:             cfg.Namespace,
-		ClusterDomain:         cfg.ClusterDomain,
-		ApplyTimeout:          cfg.ApplyTimeout,
-		PerformanceMultiplier: cfg.PerformanceMultiplier,
-		TLSEnabled:            cfg.TLSEnabled,
-		TLSDir:                cfg.TLSDir,
-		TLSValidity:           cfg.TLSValidity, // 0 -> 8760h via ApplyDefaults
-		TLSOrganization:       "gohookbridge-raft",
-		CACertPath:            cfg.TLSCACertPath,
-		CertPath:              cfg.TLSCertPath,
-		KeyPath:               cfg.TLSKeyPath,
-		ClientAuth:            clientAuth,
-		AtRestKeyFile:         cfg.AtRestKeyFile,
-		KeyringRotation:       keyringRotation,
-		RotationPeriod:        cfg.TLSRotationPeriod, // 0 -> 24h via ApplyDefaults
+		Dir:                    cfg.Dir,
+		NodeID:                 cfg.NodeID,
+		BindAddr:               cfg.BindAddr,
+		AdvertiseAddr:          cfg.AdvertiseAddr,
+		Peers:                  peerConfigs,
+		Replicas:               cfg.Replicas,
+		StatefulSetName:        cfg.StatefulSetName,
+		HeadlessService:        cfg.HeadlessService,
+		Namespace:              cfg.Namespace,
+		ClusterDomain:          cfg.ClusterDomain,
+		ApplyTimeout:           cfg.ApplyTimeout,
+		LeaderWaitTimeout:      cfg.LeaderWaitTimeout,
+		PerformanceMultiplier:  cfg.PerformanceMultiplier,
+		TerminationGracePeriod: cfg.TerminationGracePeriod,
+		TLSEnabled:             cfg.TLSEnabled,
+		TLSDir:                 cfg.TLSDir,
+		PKIMode:                pkiMode,
+		TLSValidity:            cfg.TLSValidity, // 0 -> 8760h via ApplyDefaults
+		CAValidity:             cfg.CAValidity,
+		TLSOrganization:        "gohookbridge-raft",
+		CACertPath:             cfg.TLSCACertPath,
+		CertPath:               cfg.TLSCertPath,
+		KeyPath:                cfg.TLSKeyPath,
+		ClientAuth:             clientAuth,
+		AtRestKeyFile:          cfg.AtRestKeyFile,
+		KeyringRotation:        keyringRotation,
+		ReloadPollInterval:     cfg.TLSReloadPollInterval,
+		RotationPeriod:         cfg.TLSRotationPeriod, // 0 -> 24h via ApplyDefaults
 	})
 	goraftCfg.Storage.Backend = config.StorageBackendSharedBolt
 	goraftCfg.Storage.AtRestKeyInfo = AtRestAAD
@@ -171,6 +343,10 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 	goraftCfg.NoSnapshotRestoreOnStart = cfg.NoSnapshotRestore
 	goraftCfg.TLS.CASecret = cfg.TLSCASecret
 	goraftCfg.TLS.CABootstrap = cfg.TLSCABootstrap
+	// Managed multi-node auto-CA is enabled only when a managed provider is
+	// proven to be wired (statefulset lifecycle or explicit Secret mode). The
+	// upstream adapter intentionally keeps AllowAutoCAMultiNode=false.
+	goraftCfg.TLS.AllowAutoCAMultiNode = multiNode && !manualTLS
 	if cfg.TLSSecretPollTimeout > 0 {
 		goraftCfg.TLS.SecretPollTimeout = cfg.TLSSecretPollTimeout
 	}
@@ -196,28 +372,9 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 		goraftCfg.Autopilot.Enabled = multiNode
 	}
 
-	// Wire the K8s Secret CA bootstrap provider for single-node Secret CA mode.
-	if cfg.TLSEnabled && !multiNode && cfg.BootstrapProvider == nil && cfg.TLSCACertPath == "" && cfg.TLSCASecret != "" && cfg.Clientset != nil && cfg.Namespace != "" {
-		tlsDir := cfg.TLSDir
-		if tlsDir == "" {
-			tlsDir = filepath.Join(cfg.Dir, "tls")
-		}
-		cfg.BootstrapProvider = raftk8s.NewSecretBootstrapProvider(raftk8s.SecretBootstrapConfig{
-			Clientset:    cfg.Clientset,
-			Namespace:    cfg.Namespace,
-			SecretName:   cfg.TLSCASecret,
-			CABootstrap:  cfg.TLSCABootstrap,
-			CACommonName: "raft-ca",
-			Organization: "gohookbridge-raft",
-			PollTimeout:  cfg.TLSSecretPollTimeout,
-			CacheDir:     tlsDir,
-		})
-	}
-
-	// Resolve the at-rest sealer before constructing the node. A typed-nil
-	// *storage.AESGCMKeeper wrapped in the storage.Sealer interface is non-nil,
-	// so it would defeat the nil guards below and panic on Seal/Open (and defeat
-	// go-raft's own nil-sealer fallback).
+	// Resolve the shared at-rest sealer before constructing the provider and the
+	// node: the concrete *storage.AESGCMKeeper passed as the interface is
+	// non-nil, so a typed nil would defeat go-raft's nil-sealer fallback.
 	sealer := cfg.AtRest
 	if keeper, ok := sealer.(*storage.AESGCMKeeper); ok && keeper == nil {
 		sealer = nil
@@ -230,6 +387,18 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 		sealer = keeper
 	}
 
+	// Construct exactly one managed Secret bootstrap provider for the
+	// StatefulSet lifecycle (manual or managed TLS) and preserve the historical
+	// single-node Secret CA mode.
+	if cfg.BootstrapProvider == nil {
+		cfg.BootstrapProvider = buildManagedBootstrapProvider(&cfg, sealer, pkiMode, manualTLS)
+	}
+
+	var keyringStore keyring.Store
+	if store, ok := cfg.BootstrapProvider.(keyring.Store); ok {
+		keyringStore = store
+	}
+
 	cfsm := newCompatFSM(nil)
 	node, err := goraft.NewNode(context.Background(), &goraftCfg, goraft.NodeOptions{
 		FSM:                    cfsm,
@@ -239,6 +408,9 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 		ReplicaCountAuthorizer: cfg.ReplicaCountAuthorizer,
 		Sealer:                 sealer,
 		CustomListener:         cfg.CustomListener,
+		DesiredPeers:           cfg.DesiredPeers,
+		OnKeyringInstalled:     cfg.OnKeyringInstalled,
+		Metrics:                cfg.Metrics,
 	})
 	if err != nil {
 		return nil, err
@@ -253,7 +425,17 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 		return nil, err
 	}
 
-	return &RaftStore{node: node, fsm: cfsm, sealer: sealer}, nil
+	observed, _ := cfg.DesiredPeers.(*ObservedDesiredPeers)
+	return &RaftStore{
+		node:          node,
+		fsm:           cfsm,
+		sealer:        sealer,
+		dir:           cfg.Dir,
+		generation:    cfg.GenerationFencer,
+		replicaReader: cfg.ReplicaCountAuthorizer,
+		desired:       observed,
+		keyringStore:  keyringStore,
+	}, nil
 }
 
 // sealString encrypts a sensitive string for persistence (no-op for the empty
@@ -464,6 +646,106 @@ func (rs *RaftStore) ReconcileMembership(desired []RaftPeer, timeout time.Durati
 }
 
 func (rs *RaftStore) StepDown(ctx context.Context) error { return rs.node.StepDown(ctx) }
+
+// DrainForShutdown performs lifecycle-aware shutdown: a remaining desired
+// ordinal transfers leadership best-effort, and a removed ordinal waits for
+// its committed removal and persists a tombstone. It is terminal upstream
+// (draining is never reset) and never falls back to LeaveCluster or a second
+// StepDown.
+func (rs *RaftStore) DrainForShutdown(ctx context.Context) (goraft.ShutdownMode, error) {
+	var before hraft.Configuration
+	beforeRead := false
+	if cfg, err := rs.node.GetConfiguration(); err == nil {
+		before = cfg
+		beforeRead = true
+	}
+
+	rs.setDraining(true)
+	mode, err := rs.node.DrainForShutdown(ctx)
+	rs.recordDrain(mode, err)
+
+	if err != nil {
+		return mode, err
+	}
+	if mode != goraft.ShutdownRestart || !beforeRead {
+		return mode, nil
+	}
+	after, afterErr := rs.node.GetConfiguration()
+	if afterErr != nil {
+		return mode, fmt.Errorf("drain: verify membership after restart drain: %w", afterErr)
+	}
+	if !sameConfiguration(before, after) {
+		return mode, errors.New("drain: voter set changed during restart drain")
+	}
+	return mode, nil
+}
+
+// sameConfiguration compares IDs, addresses, and suffrage.
+func sameConfiguration(a, b hraft.Configuration) bool {
+	if len(a.Servers) != len(b.Servers) {
+		return false
+	}
+	index := make(map[hraft.ServerID]hraft.Server, len(a.Servers))
+	for _, srv := range a.Servers {
+		index[srv.ID] = srv
+	}
+	for _, srv := range b.Servers {
+		other, ok := index[srv.ID]
+		if !ok || other.Address != srv.Address || other.Suffrage != srv.Suffrage {
+			return false
+		}
+	}
+	return true
+}
+
+func (rs *RaftStore) setDraining(draining bool) {
+	rs.drainMu.Lock()
+	rs.draining = draining
+	if !draining {
+		rs.drainMode = ""
+		rs.drainErr = ""
+	}
+	rs.drainMu.Unlock()
+}
+
+func (rs *RaftStore) recordDrain(mode goraft.ShutdownMode, err error) {
+	rs.drainMu.Lock()
+	rs.draining = true
+	rs.drainMode = string(mode)
+	if err != nil {
+		rs.drainErr = err.Error()
+	}
+	rs.drainMu.Unlock()
+}
+
+// DrainStatus returns observation-only drain diagnostics.
+func (rs *RaftStore) DrainStatus() (draining bool, mode, lastErr string) {
+	rs.drainMu.Lock()
+	defer rs.drainMu.Unlock()
+	return rs.draining, rs.drainMode, rs.drainErr
+}
+
+// TombstonePresent reports whether a removal tombstone exists. Only its
+// presence is inspected, never its contents.
+func (rs *RaftStore) TombstonePresent() bool {
+	if rs == nil || rs.dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(rs.dir, "removed.json"))
+	return err == nil
+}
+
+// NodeID returns the local Raft node ID.
+func (rs *RaftStore) NodeID() string { return rs.node.NodeID() }
+
+// LeaderWithID returns the current leader address and ID.
+func (rs *RaftStore) LeaderWithID() (string, string) { return rs.node.LeaderWithID() }
+
+// AppliedIndex returns the node's applied index.
+func (rs *RaftStore) AppliedIndex() uint64 { return rs.node.AppliedIndex() }
+
+// CommittedIndex returns the node's committed index.
+func (rs *RaftStore) CommittedIndex() uint64 { return rs.node.CommittedIndex() }
 
 func (rs *RaftStore) TLSProvider() *transport.DynamicTLSProvider { return rs.node.TLSProvider() }
 

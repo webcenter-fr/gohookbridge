@@ -5,14 +5,15 @@ import (
 	"flag"
 	"testing"
 
-	raftk8s "github.com/disaster37/go-raft/k8s"
 	"github.com/urfave/cli/v2"
 	"github.com/webcenter-fr/gohookbridge/internal/app"
 	"gotest.tools/v3/assert"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -37,97 +38,145 @@ func TestEffectiveNamespace(t *testing.T) {
 	assert.Equal(t, effectiveNamespace(newTestCLIContext(t, "--raft-namespace", "explicit")), "explicit")
 }
 
-func TestStatefulSetReplicaReader(t *testing.T) {
-	replicas := int32(1)
-	reader := &replicaReaderAdapter{
-		client: fake.NewSimpleClientset(&appsv1.StatefulSet{
-			ObjectMeta: metav1.ObjectMeta{Name: "gohookbridge-server", Namespace: "gohookbridge"},
-			Spec:       appsv1.StatefulSetSpec{Replicas: &replicas},
-		}),
-		namespace: "gohookbridge",
-		name:      "gohookbridge-server",
+func statefulSet(name string, replicas *int32, generation int64) *appsv1.StatefulSet {
+	return &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "gohookbridge", Generation: generation},
+		Spec:       appsv1.StatefulSetSpec{Replicas: replicas},
 	}
-
-	got, ok := reader.Replicas(context.Background())
-	assert.Assert(t, ok)
-	assert.Equal(t, got, int32(1))
-
-	// Spec.Replicas == nil defaults to (1, true) per the StatefulSet spec.
-	nilReplicas := &replicaReaderAdapter{
-		client: fake.NewSimpleClientset(&appsv1.StatefulSet{
-			ObjectMeta: metav1.ObjectMeta{Name: "nil-replicas", Namespace: "gohookbridge"},
-		}),
-		namespace: "gohookbridge",
-		name:      "nil-replicas",
-	}
-	got, ok = nilReplicas.Replicas(context.Background())
-	assert.Assert(t, ok)
-	assert.Equal(t, got, int32(1))
-
-	missing := &replicaReaderAdapter{
-		client:    reader.client,
-		namespace: "gohookbridge",
-		name:      "absent",
-	}
-	got, ok = missing.Replicas(context.Background())
-	assert.Assert(t, !ok)
-	assert.Equal(t, got, int32(0))
-
-	var nilReader *replicaReaderAdapter
-	got, ok = nilReader.Replicas(context.Background())
-	assert.Assert(t, !ok)
-	assert.Equal(t, got, int32(0))
 }
 
-func TestSoftGenerationFencer(t *testing.T) {
+func TestStatefulSetReplicaReader(t *testing.T) {
+	const ns = "gohookbridge"
+	one := int32(1)
+	three := int32(3)
+
+	t.Run("desired state returns replicas and generation", func(t *testing.T) {
+		client := fake.NewSimpleClientset(statefulSet("sts", &three, 42))
+		reader := newStatefulSetReplicaReader(client, ns, "sts")
+		replicas, generation, err := reader.DesiredState(context.Background())
+		assert.NilError(t, err)
+		assert.Equal(t, replicas, int32(3))
+		assert.Equal(t, generation, int64(42))
+	})
+
+	t.Run("nil spec.replicas is an error, never one replica", func(t *testing.T) {
+		client := fake.NewSimpleClientset(statefulSet("sts", nil, 1))
+		reader := newStatefulSetReplicaReader(client, ns, "sts")
+		_, _, err := reader.DesiredState(context.Background())
+		assert.Assert(t, err != nil)
+		assert.ErrorContains(t, err, "no spec.replicas")
+
+		replicas, ok := reader.Replicas(context.Background())
+		assert.Assert(t, !ok)
+		assert.Equal(t, replicas, int32(0))
+	})
+
+	t.Run("missing StatefulSet is an error", func(t *testing.T) {
+		reader := newStatefulSetReplicaReader(fake.NewSimpleClientset(), ns, "absent")
+		_, ok := reader.Replicas(context.Background())
+		assert.Assert(t, !ok)
+	})
+
+	t.Run("constructor returns nil without a client", func(t *testing.T) {
+		assert.Assert(t, newStatefulSetReplicaReader(nil, ns, "sts") == nil)
+	})
+
+	t.Run("initial one replica authorizes recovery", func(t *testing.T) {
+		client := fake.NewSimpleClientset(statefulSet("sts", &one, 1))
+		reader := newStatefulSetReplicaReader(client, ns, "sts")
+		replicas, _, err := reader.DesiredState(context.Background())
+		assert.NilError(t, err)
+		assert.Equal(t, replicas, int32(1))
+	})
+}
+
+func TestGenerationStoreFailsClosed(t *testing.T) {
 	const ns, secret = "gohookbridge", "raft-ca"
 
-	t.Run("read missing secret returns false", func(t *testing.T) {
-		fencer := &softGenerationFencer{store: raftk8s.NewGenerationStore(fake.NewSimpleClientset(), ns, secret)}
-		gen, ok := fencer.ReadClusterGeneration(context.Background())
-		assert.Assert(t, !ok)
-		assert.Equal(t, gen, uint64(0))
+	t.Run("read missing secret returns an error", func(t *testing.T) {
+		store := newGenerationStore(fake.NewSimpleClientset(), ns, secret)
+		_, err := store.ReadClusterGenerationE(context.Background())
+		assert.Assert(t, err != nil)
 	})
 
 	t.Run("bump increments the generation", func(t *testing.T) {
 		clientset := fake.NewSimpleClientset(&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: secret, Namespace: ns},
 		})
-		fencer := &softGenerationFencer{store: raftk8s.NewGenerationStore(clientset, ns, secret)}
-		gen, err := fencer.BumpClusterGeneration(context.Background())
+		store := newGenerationStore(clientset, ns, secret)
+		gen, err := store.BumpClusterGeneration(context.Background())
 		assert.NilError(t, err)
 		assert.Equal(t, gen, uint64(1))
 
-		read, ok := fencer.ReadClusterGeneration(context.Background())
-		assert.Assert(t, ok)
+		read, err := store.ReadClusterGenerationE(context.Background())
+		assert.NilError(t, err)
 		assert.Equal(t, read, uint64(1))
 	})
 
-	t.Run("rbac-forbidden bump returns nil error with warning", func(t *testing.T) {
+	t.Run("forbidden read returns an error", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: secret, Namespace: ns},
+		})
+		clientset.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, forbiddenError()
+		})
+		store := newGenerationStore(clientset, ns, secret)
+		_, err := store.ReadClusterGenerationE(context.Background())
+		assert.Assert(t, err != nil)
+	})
+
+	t.Run("forbidden bump returns an error instead of success", func(t *testing.T) {
 		clientset := fake.NewSimpleClientset(&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: secret, Namespace: ns},
 		})
 		clientset.PrependReactor("update", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
-			return true, nil, &forbiddenError{}
+			return true, nil, forbiddenError()
 		})
-		fencer := &softGenerationFencer{store: raftk8s.NewGenerationStore(clientset, ns, secret)}
-		gen, err := fencer.BumpClusterGeneration(context.Background())
-		assert.NilError(t, err, "a forbidden bump must not abort startup")
+		store := newGenerationStore(clientset, ns, secret)
+		gen, err := store.BumpClusterGeneration(context.Background())
+		assert.Assert(t, err != nil, "a forbidden bump must fail closed")
 		assert.Equal(t, gen, uint64(0))
 	})
 
-	t.Run("nil fencer is inert", func(t *testing.T) {
-		var fencer *softGenerationFencer
-		gen, ok := fencer.ReadClusterGeneration(context.Background())
-		assert.Assert(t, !ok)
-		assert.Equal(t, gen, uint64(0))
-		bumped, err := fencer.BumpClusterGeneration(context.Background())
+	t.Run("constructor returns nil without inputs", func(t *testing.T) {
+		assert.Assert(t, newGenerationStore(nil, ns, secret) == nil)
+		assert.Assert(t, newGenerationStore(fake.NewSimpleClientset(), "", secret) == nil)
+	})
+}
+
+func TestDesiredPeerResolver(t *testing.T) {
+	const ns = "gohookbridge"
+	three := int32(3)
+
+	t.Run("resolves live replicas with generation", func(t *testing.T) {
+		client := fake.NewSimpleClientset(statefulSet("gohookbridge-server", &three, 7))
+		source := newDesiredPeerResolver(client, ns, "gohookbridge-server", "gohookbridge-server-headless", "cluster.local", 6001)
+		peers, generation, err := source.ResolveDesiredPeers(context.Background())
 		assert.NilError(t, err)
-		assert.Equal(t, bumped, uint64(0))
+		assert.Equal(t, generation, int64(7))
+		assert.Equal(t, len(peers), 3)
+		assert.Equal(t, peers[0].ID, "gohookbridge-server-0")
+		assert.Equal(t, peers[0].Address, "gohookbridge-server-0.gohookbridge-server-headless.gohookbridge.svc.cluster.local:6001")
+	})
+
+	t.Run("API failure is an error, never zero peers", func(t *testing.T) {
+		client := fake.NewSimpleClientset(statefulSet("gohookbridge-server", &three, 7))
+		client.PrependReactor("get", "statefulsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, "gohookbridge-server", nil)
+		})
+		source := newDesiredPeerResolver(client, ns, "gohookbridge-server", "gohookbridge-server-headless", "", 6001)
+		peers, generation, err := source.ResolveDesiredPeers(context.Background())
+		assert.Assert(t, err != nil)
+		assert.Assert(t, peers == nil)
+		assert.Equal(t, generation, int64(0))
+	})
+
+	t.Run("missing configuration returns nil", func(t *testing.T) {
+		assert.Assert(t, newDesiredPeerResolver(fake.NewSimpleClientset(), ns, "sts", "", "", 6001) == nil)
 	})
 }
 
 // forbiddenError mimics a Kubernetes RBAC Forbidden error.
-type forbiddenError struct{}
-
-func (e *forbiddenError) Error() string { return "secrets is forbidden: User cannot update resource" }
+func forbiddenError() error {
+	return apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "raft-ca", nil)
+}

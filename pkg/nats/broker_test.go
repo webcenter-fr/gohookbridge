@@ -433,3 +433,114 @@ func TestSubscriberQueueBytesBound(t *testing.T) {
 	}
 	assert.Equal(t, int64(2), b.DroppedFanout(), "no further drops once the consumer keeps up")
 }
+
+func TestSetRoutesHotReload(t *testing.T) {
+	brokerA, err := New(Config{
+		NodeID:      "reload-a",
+		Port:        4271,
+		ClusterPort: 6271,
+		BufferSize:  100,
+		ClusterName: "reload-cluster",
+	})
+	assert.NilError(t, err)
+	defer brokerA.Shutdown()
+
+	brokerB, err := New(Config{
+		NodeID:      "reload-b",
+		Port:        4272,
+		ClusterPort: 6272,
+		BufferSize:  100,
+		ClusterName: "reload-cluster",
+	})
+	assert.NilError(t, err)
+	defer brokerB.Shutdown()
+
+	_, live := brokerB.Subscribe("reload", time.Time{}, 100)
+	defer brokerB.Unsubscribe("reload", live)
+
+	// Addition: B starts with no routes and is connected at runtime.
+	assert.NilError(t, brokerB.SetRoutes([]string{"nats://127.0.0.1:6271"}))
+	waitForDelivery(t, brokerA, live, "added")
+
+	// Removal: once the route is dropped, new publishes must not reach B.
+	assert.NilError(t, brokerB.SetRoutes(nil))
+	time.Sleep(2 * time.Second)
+	drainSubscriber(live)
+	assert.NilError(t, brokerA.Publish("reload", []byte("after-removal")))
+	select {
+	case data := <-live.C:
+		t.Fatalf("received %q after the route was removed", string(data))
+	case <-time.After(1 * time.Second):
+	}
+}
+
+func TestSetRoutesInvalidLeavesPreviousRoutes(t *testing.T) {
+	broker, err := New(Config{
+		NodeID:      "invalid-routes",
+		Port:        4273,
+		ClusterPort: 6273,
+		Routes:      []string{"nats://127.0.0.1:6271"},
+		BufferSize:  10,
+		ClusterName: "invalid-cluster",
+	})
+	assert.NilError(t, err)
+	defer broker.Shutdown()
+
+	before := len(broker.opts.Routes)
+	err = broker.SetRoutes([]string{"not-a-url"})
+	assert.Assert(t, err != nil)
+	assert.Equal(t, len(broker.opts.Routes), before, "a failed parse must keep the last good routes")
+}
+
+func TestSetRoutesConcurrentPublish(t *testing.T) {
+	broker, err := New(Config{
+		NodeID:      "concurrent-routes",
+		Port:        4274,
+		ClusterPort: 6274,
+		BufferSize:  100,
+		ClusterName: "concurrent-cluster",
+	})
+	assert.NilError(t, err)
+	defer broker.Shutdown()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 25; i++ {
+			if i%2 == 0 {
+				_ = broker.SetRoutes([]string{"nats://127.0.0.1:6271"})
+			} else {
+				_ = broker.SetRoutes(nil)
+			}
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		assert.NilError(t, broker.Publish("concurrent", []byte("x")))
+	}
+	<-done
+}
+
+func waitForDelivery(t *testing.T, publisher *Broker, live *Subscriber, payload string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		assert.NilError(t, publisher.Publish("reload", []byte(payload)))
+		select {
+		case data := <-live.C:
+			assert.Equal(t, payload, string(data))
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	t.Fatal("timeout waiting for route reload delivery")
+}
+
+func drainSubscriber(live *Subscriber) {
+	for {
+		select {
+		case <-live.C:
+		default:
+			return
+		}
+	}
+}
