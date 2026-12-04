@@ -597,7 +597,10 @@ change set. It supersedes any conflicting statement above.
   (`mode=in-band`; new installs are self-signed, existing upgrades migrate
   through SharedCA). Exactly one named bootstrap Secret
   (`<fullname>-server-raft-keyring`) is written by the server, with RBAC scoped
-  to `get`/`create`/`update` on that Secret only (no wildcard, no `delete`).
+  to `get`/`update` on that Secret only (no wildcard, no create, no `delete`):
+  the chart pre-creates that Secret as an empty stub — Kubernetes RBAC cannot
+  restrict `create` by resource name — and re-renders the live data
+  byte-for-byte on upgrade, so the server never needs or gets the create verb.
   The CA private key and keyring are stored in that Secret; keyring private
   material is sealed with the shared at-rest KEK, and diagnostics/logs never
   expose Secret contents, PEM bodies, tokens, or keyring JSON. Manual
