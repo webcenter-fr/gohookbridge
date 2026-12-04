@@ -16,12 +16,16 @@ rules:
 {{- if .Values.server.raft.tls.enabled }}
 # The managed SecretBootstrapProvider is the only runtime writer of CA/keyring/
 # identity/bootstrap state, and the generation store may update only the
-# "generation" key. Kubernetes RBAC cannot restrict the create verb by
-# resource name, so the chart pre-creates the managed Secret as an empty stub
-# (server-raft-bootstrap-secret.yaml, lookup-preserved on upgrade) and the
-# role grants only get/update on that name: the provider fills the stub via
-# update on first boot. There is no wildcard Secret access, no create, and
-# no delete verb.
+# "generation" key. Reads and every update stay scoped to the named managed
+# bootstrap Secret. The create verb must be granted WITHOUT resourceNames:
+# Kubernetes RBAC cannot restrict create by resource name (the object's name is
+# unknown at authorization time), and upstream's first-boot contract requires
+# the bootstrap node to create this Secret — an existing-but-empty Secret is
+# a fatal recovery-source error, not a claimable state. There is still no
+# delete, no list, and no wildcard verb.
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create"]
 - apiGroups: [""]
   resources: ["secrets"]
   resourceNames:

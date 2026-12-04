@@ -58,7 +58,6 @@ KUBECTL=(kubectl)
 
 if "${KUBECTL[@]}" -n "$NAMESPACE" get secret "$SECRET" >/dev/null 2>&1; then
   echo "refusing to overwrite existing Secret $NAMESPACE/$SECRET" >&2
-  echo "if it is only the chart's empty stub (no ca.crt data), delete it and re-run: kubectl -n $NAMESPACE delete secret $SECRET" >&2
   exit 1
 fi
 

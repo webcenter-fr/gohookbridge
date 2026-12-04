@@ -596,11 +596,11 @@ change set. It supersedes any conflicting statement above.
 - Multi-node StatefulSets use a **managed in-band CA/keyring** by default
   (`mode=in-band`; new installs are self-signed, existing upgrades migrate
   through SharedCA). Exactly one named bootstrap Secret
-  (`<fullname>-server-raft-keyring`) is written by the server, with RBAC scoped
-  to `get`/`update` on that Secret only (no wildcard, no create, no `delete`):
-  the chart pre-creates that Secret as an empty stub — Kubernetes RBAC cannot
-  restrict `create` by resource name — and re-renders the live data
-  byte-for-byte on upgrade, so the server never needs or gets the create verb.
+  (`<fullname>-server-raft-keyring`) is written by the server. Its RBAC grant
+  is the minimum Kubernetes allows: `get`/`update` scoped to that name only,
+  plus a namespace-scoped `create` (Kubernetes RBAC cannot restrict `create`
+  by resource name and the first-boot contract requires the bootstrap node to
+  create the Secret); there is no `delete`, no `list`, and no wildcard.
   The CA private key and keyring are stored in that Secret; keyring private
   material is sealed with the shared at-rest KEK, and diagnostics/logs never
   expose Secret contents, PEM bodies, tokens, or keyring JSON. Manual

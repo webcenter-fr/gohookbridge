@@ -137,10 +137,11 @@ func TestInternalIngressFailsClosedOnMissingPrivateExposure(t *testing.T) {
 }
 
 // TestServerSAWritesOnlyManagedBootstrapSecret replaces the pre-F14 assumption
-// that the server never writes Secrets. Decoded YAML proves the runtime grant
-// is get/update scoped to the single managed bootstrap Secret (the chart
-// pre-creates that Secret as an empty stub because Kubernetes RBAC cannot
-// name-restrict create), with no wildcard, create, or delete verb.
+// that the server never writes Secrets. Decoded YAML proves reads and updates
+// are scoped to the single managed bootstrap Secret, create is granted without
+// resource names (Kubernetes RBAC cannot name-restrict create and the
+// upstream first-boot contract requires the bootstrap node to create the
+// Secret), and there is no delete, list, or wildcard verb.
 func TestServerSAWritesOnlyManagedBootstrapSecret(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("the helm binary is not installed")
@@ -154,9 +155,16 @@ func TestServerSAWritesOnlyManagedBootstrapSecret(t *testing.T) {
 	rules := asSlice(t, role["rules"])
 
 	var secretRule map[string]any
+	createRules := 0
 	for _, raw := range rules {
 		rule := asMap(t, raw)
 		if resources := asSlice(t, rule["resources"]); len(resources) == 1 && resources[0] == "secrets" {
+			verbs := stringSlice(t, rule["verbs"])
+			if containsString(verbs, "create") {
+				createRules++
+				assert.Assert(t, rule["resourceNames"] == nil,
+					"create cannot be name-restricted; a resourceNames create rule grants nothing")
+			}
 			names := asSlice(t, rule["resourceNames"])
 			for _, name := range names {
 				str, ok := name.(string)
@@ -168,40 +176,20 @@ func TestServerSAWritesOnlyManagedBootstrapSecret(t *testing.T) {
 		}
 	}
 	assert.Assert(t, secretRule != nil, "expected a scoped managed-Secret rule")
-	verbs := stringSlice(t, secretRule["verbs"])
-	assert.DeepEqual(t, verbs, []string{"get", "update"})
-	names := stringSlice(t, secretRule["resourceNames"])
-	assert.DeepEqual(t, names, []string{"gohookbridge-gohookbridge-server-raft-keyring"})
+	assert.DeepEqual(t, stringSlice(t, secretRule["verbs"]), []string{"get", "update"})
+	assert.DeepEqual(t, stringSlice(t, secretRule["resourceNames"]), []string{"gohookbridge-gohookbridge-server-raft-keyring"})
+	assert.Equal(t, createRules, 1, "exactly one create rule for the bootstrap Secret")
 
 	for _, raw := range rules {
 		rule := asMap(t, raw)
 		if resources := stringSlice(t, rule["resources"]); len(resources) == 1 && resources[0] == "secrets" {
 			for _, verb := range stringSlice(t, rule["verbs"]) {
 				assert.Assert(t, verb != "delete", "no Secret delete verb is allowed")
-				assert.Assert(t, verb != "create", "the chart owns Secret creation; the server must not need create")
+				assert.Assert(t, verb != "list", "no Secret list verb is allowed")
 				assert.Assert(t, verb != "*", "no wildcard Secret verb is allowed")
 			}
 		}
 	}
-}
-
-// TestManagedBootstrapSecretStub proves the chart pre-creates the managed
-// bootstrap Secret empty (fresh template/lookup-miss renders an empty data
-// map), so the server's provider populates it via update without needing the
-// RBAC create verb.
-func TestManagedBootstrapSecretStub(t *testing.T) {
-	if _, err := exec.LookPath("helm"); err != nil {
-		t.Skip("the helm binary is not installed")
-	}
-	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
-	assert.NilError(t, err)
-	chartPath := filepath.Join(repoRoot, "helm", "gohookbridge")
-
-	objects := renderObjects(t, chartPath)
-	stub := findObject(t, objects, "Secret", "gohookbridge-gohookbridge-server-raft-keyring")
-	assert.Equal(t, stub["type"], "Opaque")
-	data := asMap(t, stub["data"])
-	assert.Equal(t, len(data), 0, "a fresh render must not fabricate CA/keyring data")
 }
 
 // TestManualCertMode proves mode=manual keeps the pre-provisioned PEM

@@ -14,11 +14,12 @@ boundaries, and diagnostics.
   `ca.crt`, `ca.key`, `ca-bundle.crt`, `keyring.json`, cluster identity,
   bootstrap state/token, and keyring metadata in the managed bootstrap Secret
   (`<fullname>-server-raft-keyring` by default). The generation store may update
-  only the `generation` key. The chart pre-creates that Secret as an empty stub
-  and preserves the live data on every upgrade (`lookup`); the server's RBAC is
-  therefore only `get`/`update` on that name (Kubernetes cannot restrict
-  `create` by resource name, and the server never needs it). No rotation
-  callback performs blocking Kubernetes or Raft work.
+  only the `generation` key. The server's RBAC is `get`/`update` scoped to that
+  name plus a namespace-scoped `create` for the one-time first bootstrap
+  (Kubernetes RBAC cannot restrict `create` by resource name, and an
+  existing-but-empty Secret is a fatal recovery-source error upstream, so the
+  bootstrap node must create the Secret itself). No rotation callback performs
+  blocking Kubernetes or Raft work.
 - **One shared KEK.** Every StatefulSet replica, including the initial replica
   1, mounts the same at-rest key file. The chart generates the
   `<fullname>-at-rest` Secret and preserves it across upgrades; an
@@ -70,8 +71,7 @@ StatefulSet, and no active manual rotation.
      --ca-cert ./offline/ca.crt --ca-key ./offline/ca.key
    ```
 
-   The tool refuses to overwrite an existing managed Secret (if only the
-   chart's empty stub is present, delete it and re-run) and prints no key
+   The tool refuses to overwrite an existing managed Secret and prints no key
    material. `mode=manual` now fails closed at startup if this Secret is absent
    or has no `ca.crt`/`ca.key`, so this step is mandatory. Do not delete or
    repurpose the manual node-set Secret yet.
