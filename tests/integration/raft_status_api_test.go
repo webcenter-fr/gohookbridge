@@ -89,6 +89,16 @@ func TestRaftStatusAndMetricsAPI(t *testing.T) {
 	assert.Assert(t, len(members) >= 1)
 	assert.Assert(t, status["node_id"] != "")
 	assert.Assert(t, status["cluster_id"] != "")
+	assert.Assert(t, status["last_index"] != nil, "last_index must be present")
+	latest, ok := status["latest_config"].(map[string]any)
+	assert.Assert(t, ok, "latest_config must be present")
+	assert.Equal(t, latest["source"], "get_configuration")
+	committed, ok := status["committed_config"].(map[string]any)
+	assert.Assert(t, ok, "committed_config must be present")
+	assert.Equal(t, committed["source"], "log_store")
+	if committedMembers, ok := committed["members"].([]any); ok {
+		assert.Assert(t, committedMembers != nil, "committed_config.members must be an array when present")
+	}
 	raw, err := json.Marshal(status)
 	assert.NilError(t, err)
 	for _, forbidden := range []string{"ca.key", "PRIVATE KEY", "key_pem", "bootstrap-token", "keyring.json"} {

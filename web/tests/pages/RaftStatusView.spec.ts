@@ -26,6 +26,27 @@ function baseStatus(overrides: Record<string, any> = {}) {
     leader_address: 'server-0.headless:6001',
     applied_index: 100,
     committed_index: 101,
+    last_index: 101,
+    latest_config: {
+      available: true,
+      source: 'get_configuration',
+      index: 0,
+      self_present: true,
+      members: [
+        { id: 'gohookbridge-server-0', address: 'server-0.headless:6001', suffrage: 'Voter' },
+        { id: 'gohookbridge-server-1', address: 'server-1.headless:6001', suffrage: 'Voter' },
+      ],
+    },
+    committed_config: {
+      available: true,
+      source: 'log_store',
+      index: 99,
+      self_present: true,
+      members: [
+        { id: 'gohookbridge-server-0', address: 'server-0.headless:6001', suffrage: 'Voter' },
+        { id: 'gohookbridge-server-1', address: 'server-1.headless:6001', suffrage: 'Voter' },
+      ],
+    },
     keyring: {
       enabled: true,
       term: 2,
@@ -105,6 +126,25 @@ describe('RaftStatusView', () => {
     expect(wrapper.text()).toContain('draining')
     expect(wrapper.text()).toContain('scale-down')
     expect(wrapper.text()).toContain('Tombstone: present')
+    wrapper.unmount()
+  })
+
+  it('renders the latest and committed configuration views', async () => {
+    mockGetRaftStatus.mockResolvedValue(baseStatus({
+      committed_config: {
+        available: false,
+        source: 'log_store',
+        index: 0,
+        self_present: false,
+        members: [],
+        error: 'no configuration entry in retained logs',
+      },
+    }))
+    const wrapper = await mountSuspended(RaftStatusView)
+
+    expect(wrapper.text()).toContain('self present')
+    expect(wrapper.text()).toContain('committed configuration unavailable')
+    expect(wrapper.text()).toContain('no configuration entry in retained logs')
     wrapper.unmount()
   })
 

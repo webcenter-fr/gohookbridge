@@ -122,12 +122,24 @@ export interface RaftDrainStatus {
   tombstone_present: boolean
 }
 
+export interface RaftConfigView {
+  available: boolean
+  source?: string
+  index: number
+  self_present: boolean
+  members: RaftMemberStatus[]
+  error?: string
+}
+
 export interface RaftStatus {
   node_id: string
   cluster_id: string
   generation: number
   ready: boolean
   members: RaftMemberStatus[]
+  last_index: number
+  latest_config?: RaftConfigView
+  committed_config?: RaftConfigView
   desired_replicas: number
   desired_generation: number
   last_desired_read_at?: string

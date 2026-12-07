@@ -50,7 +50,19 @@
           <div><dt class="text-(--ui-text-muted)">Leader address</dt><dd class="m-0 font-mono">{{ status.leader_address || 'unknown' }}</dd></div>
           <div><dt class="text-(--ui-text-muted)">Applied index</dt><dd class="m-0">{{ status.applied_index }}</dd></div>
           <div><dt class="text-(--ui-text-muted)">Committed index</dt><dd class="m-0">{{ status.committed_index }}</dd></div>
+          <div><dt class="text-(--ui-text-muted)">Last log index</dt><dd class="m-0">{{ status.last_index }}</dd></div>
         </dl>
+        <p class="mt-3 mb-0 text-(--ui-text-muted)">
+          Latest configuration (hashicorp/raft <code>GetConfiguration</code>, possibly uncommitted):
+          {{ status.latest_config?.self_present ? 'self present' : 'self absent' }}
+          <span v-if="status.committed_config?.available">
+            · committed configuration at index {{ status.committed_config.index }}:
+            {{ status.committed_config.self_present ? 'self present' : 'self absent' }}
+          </span>
+          <span v-else>
+            · committed configuration unavailable: {{ status.committed_config?.error || 'unknown' }}
+          </span>
+        </p>
       </UCard>
 
       <UCard>

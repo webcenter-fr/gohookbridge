@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	hraft "github.com/hashicorp/raft"
 	"github.com/webcenter-fr/gohookbridge/internal/domain"
 )
 
@@ -16,6 +17,12 @@ const (
 	clusterIDFile  = "cluster-id"
 	generationFile = "generation"
 )
+
+// committedConfigScanLimit bounds the backward log scan used to reconstruct
+// the committed configuration. Configuration entries are rare, so a normal read
+// stops after a handful of entries; the limit only protects diagnostics from
+// unbounded work on a long command tail.
+const committedConfigScanLimit = 4096
 
 // RaftStatus returns an authenticated, non-sensitive operational snapshot.
 // A committed-configuration read failure is returned to the caller so the API
@@ -33,17 +40,14 @@ func (rs *RaftStore) RaftStatus(ctx context.Context) (domain.RaftStatus, error) 
 	status.NodeID = rs.node.NodeID()
 	status.Ready = rs.node.IsCleanState()
 
+	// hashicorp/raft documents GetConfiguration as "the latest configuration.
+	// This may not yet be committed." Expose it as the latest view only.
 	cfg, err := rs.node.GetConfiguration()
 	if err != nil {
-		return status, fmt.Errorf("read committed raft configuration: %w", err)
+		return status, fmt.Errorf("read latest raft configuration: %w", err)
 	}
-	for _, srv := range cfg.Servers {
-		status.Members = append(status.Members, domain.RaftMemberStatus{
-			ID:       string(srv.ID),
-			Address:  string(srv.Address),
-			Suffrage: srv.Suffrage.String(),
-		})
-	}
+	status.Latest = newRaftConfigView("get_configuration", 0, cfg, status.NodeID)
+	status.Members = status.Latest.Members
 
 	status.LeaderAddress, status.LeaderID = rs.node.LeaderWithID()
 	term, err := parseRaftTerm(rs.node.Stats()["term"])
@@ -53,6 +57,9 @@ func (rs *RaftStore) RaftStatus(ctx context.Context) (domain.RaftStatus, error) 
 	status.Term = term
 	status.AppliedIndex = rs.node.AppliedIndex()
 	status.CommittedIndex = rs.node.CommittedIndex()
+	status.LastIndex = rs.lastIndex()
+
+	status.Committed = rs.committedConfigurationView(status.CommittedIndex, status.NodeID)
 
 	status.ClusterID, status.Keyring.RecoveryReadError = rs.readClusterIdentity(ctx)
 	status.Generation = rs.readGeneration(ctx)
@@ -93,6 +100,133 @@ func (rs *RaftStore) RaftStatus(ctx context.Context) (domain.RaftStatus, error) 
 	status.Drain.TombstonePresent = rs.TombstonePresent()
 
 	return status, nil
+}
+
+// newRaftConfigView converts a hashicorp/raft configuration into the
+// allowlisted member view. index is only set for the committed (log-derived)
+// view because GetConfiguration exposes no index.
+func newRaftConfigView(source string, index uint64, cfg hraft.Configuration, selfID string) domain.RaftConfigView {
+	view := domain.RaftConfigView{
+		Available: true,
+		Source:    source,
+		Index:     index,
+		Members:   make([]domain.RaftMemberStatus, 0, len(cfg.Servers)),
+	}
+	for _, srv := range cfg.Servers {
+		view.Members = append(view.Members, domain.RaftMemberStatus{
+			ID:       string(srv.ID),
+			Address:  string(srv.Address),
+			Suffrage: srv.Suffrage.String(),
+		})
+		if string(srv.ID) == selfID {
+			view.SelfPresent = true
+		}
+	}
+	return view
+}
+
+// lastIndex returns the last log index. It prefers the node stat and falls back
+// to the log store so the field is meaningful even when stats are unavailable.
+func (rs *RaftStore) lastIndex() uint64 {
+	if raw := rs.node.Stats()["last_log_index"]; raw != "" {
+		if idx, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			return idx
+		}
+	}
+	backend := rs.node.Storage()
+	if backend == nil || backend.LogStore() == nil {
+		return 0
+	}
+	last, err := backend.LogStore().LastIndex()
+	if err != nil {
+		return 0
+	}
+	return last
+}
+
+// committedConfigurationView reconstructs the configuration that is committed
+// on this node: the newest LogConfiguration entry with index <= commitIndex in
+// the local log store. This is a genuine committed view, not GetConfiguration,
+// which hashicorp/raft documents as possibly uncommitted. When the entry has
+// been compacted into a snapshot the view reports Available=false with the
+// reason instead of substituting the latest configuration.
+//
+// The result is cached per commit index: status is polled frequently while a
+// pod drains and commit_index does not move during that window, so the backward
+// scan runs once per commit advance rather than on every request.
+func (rs *RaftStore) committedConfigurationView(commitIndex uint64, selfID string) domain.RaftConfigView {
+	if commitIndex == 0 {
+		return domain.RaftConfigView{Source: "log_store", Error: "commit index is zero"}
+	}
+
+	rs.committedCfgMu.Lock()
+	if rs.committedCfgFor == commitIndex {
+		index, cfg, ok, errText := rs.committedCfgIndex, rs.committedCfg, rs.committedCfgOK, rs.committedCfgErr
+		rs.committedCfgMu.Unlock()
+		return committedViewFromCache(index, cfg, ok, errText, selfID)
+	}
+	rs.committedCfgMu.Unlock()
+
+	index, cfg, err := rs.scanCommittedConfiguration(commitIndex)
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	rs.committedCfgMu.Lock()
+	rs.committedCfgFor = commitIndex
+	rs.committedCfgIndex = index
+	rs.committedCfg = cfg
+	rs.committedCfgOK = err == nil
+	rs.committedCfgErr = errText
+	rs.committedCfgMu.Unlock()
+
+	return committedViewFromCache(index, cfg, err == nil, errText, selfID)
+}
+
+func committedViewFromCache(index uint64, cfg hraft.Configuration, ok bool, errText, selfID string) domain.RaftConfigView {
+	if !ok {
+		return domain.RaftConfigView{Source: "log_store", Error: errText}
+	}
+	return newRaftConfigView("log_store", index, cfg, selfID)
+}
+
+// scanCommittedConfiguration walks backwards from commitIndex looking for the
+// most recent configuration entry. The scan is bounded and never mutates raft
+// state.
+func (rs *RaftStore) scanCommittedConfiguration(commitIndex uint64) (uint64, hraft.Configuration, error) {
+	backend := rs.node.Storage()
+	if backend == nil || backend.LogStore() == nil {
+		return 0, hraft.Configuration{}, fmt.Errorf("log store is unavailable")
+	}
+	return scanCommittedConfiguration(backend.LogStore(), commitIndex)
+}
+
+func scanCommittedConfiguration(logs hraft.LogStore, commitIndex uint64) (uint64, hraft.Configuration, error) {
+	first, err := logs.FirstIndex()
+	if err != nil {
+		return 0, hraft.Configuration{}, fmt.Errorf("read first log index: %w", err)
+	}
+	if first == 0 || first > commitIndex {
+		return 0, hraft.Configuration{}, fmt.Errorf("no retained log entry at or below commit index %d", commitIndex)
+	}
+
+	var entry hraft.Log
+	for idx, scanned := commitIndex, 0; idx >= first; idx-- {
+		if scanned >= committedConfigScanLimit {
+			return 0, hraft.Configuration{}, fmt.Errorf("no configuration entry within %d entries below commit index %d (compacted or truncated)", committedConfigScanLimit, commitIndex)
+		}
+		scanned++
+		if err := logs.GetLog(idx, &entry); err != nil {
+			return 0, hraft.Configuration{}, fmt.Errorf("read log %d: %w", idx, err)
+		}
+		if entry.Type == hraft.LogConfiguration {
+			return idx, hraft.DecodeConfiguration(entry.Data), nil
+		}
+		if idx == 0 {
+			break
+		}
+	}
+	return 0, hraft.Configuration{}, fmt.Errorf("no configuration entry in retained logs up to commit index %d", commitIndex)
 }
 
 // parseRaftTerm converts the node's raw term stat into a uint64. A missing or

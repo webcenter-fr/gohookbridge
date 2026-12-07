@@ -25,6 +25,9 @@ type RaftStatusResponse struct {
 	Generation        uint64             `json:"generation"`
 	Ready             bool               `json:"ready"`
 	Members           []RaftMemberStatus `json:"members"`
+	LastIndex         uint64             `json:"last_index"`
+	LatestConfig      RaftConfigStatus   `json:"latest_config"`
+	CommittedConfig   RaftConfigStatus   `json:"committed_config"`
 	DesiredReplicas   int                `json:"desired_replicas"`
 	DesiredGeneration int64              `json:"desired_generation"`
 	LastDesiredReadAt string             `json:"last_desired_read_at,omitempty"`
@@ -36,6 +39,19 @@ type RaftStatusResponse struct {
 	CommittedIndex    uint64             `json:"committed_index"`
 	Keyring           RaftKeyringStatus  `json:"keyring"`
 	Drain             RaftDrainStatus    `json:"drain"`
+}
+
+// RaftConfigStatus distinguishes hashicorp/raft's possibly-uncommitted latest
+// configuration from the committed configuration reconstructed from the local
+// log store. SelfPresent is the field that decides whether an exiting node
+// observed its own removal in a committed view.
+type RaftConfigStatus struct {
+	Available   bool               `json:"available"`
+	Source      string             `json:"source,omitempty"`
+	Index       uint64             `json:"index"`
+	SelfPresent bool               `json:"self_present"`
+	Members     []RaftMemberStatus `json:"members"`
+	Error       string             `json:"error,omitempty"`
 }
 
 // RaftMemberStatus is one committed Raft member.
@@ -94,6 +110,9 @@ func toRaftStatusResponse(status domain.RaftStatus) RaftStatusResponse {
 		Generation:        status.Generation,
 		Ready:             status.Ready,
 		Members:           make([]RaftMemberStatus, 0, len(status.Members)),
+		LastIndex:         status.LastIndex,
+		LatestConfig:      toRaftConfigStatus(status.Latest),
+		CommittedConfig:   toRaftConfigStatus(status.Committed),
 		DesiredReplicas:   status.DesiredReplicas,
 		DesiredGeneration: status.DesiredGeneration,
 		DesiredReadError:  status.DesiredReadError,
@@ -133,4 +152,23 @@ func toRaftStatusResponse(status domain.RaftStatus) RaftStatusResponse {
 		})
 	}
 	return resp
+}
+
+func toRaftConfigStatus(view domain.RaftConfigView) RaftConfigStatus {
+	members := make([]RaftMemberStatus, 0, len(view.Members))
+	for _, member := range view.Members {
+		members = append(members, RaftMemberStatus{
+			ID:       member.ID,
+			Address:  member.Address,
+			Suffrage: member.Suffrage,
+		})
+	}
+	return RaftConfigStatus{
+		Available:   view.Available,
+		Source:      view.Source,
+		Index:       view.Index,
+		SelfPresent: view.SelfPresent,
+		Members:     members,
+		Error:       view.Error,
+	}
 }

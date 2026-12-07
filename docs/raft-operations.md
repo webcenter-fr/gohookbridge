@@ -260,11 +260,23 @@ the supported rejoin path.
 ## Diagnostics
 
 `GET /api/raft/status` (internal listener, `global:read`) returns only:
-identity, generation, readiness, committed members, desired replicas/generation,
-last successful desired read and its error, leader, term, indexes, keyring metadata
+identity, generation, readiness, the latest Raft configuration (hashicorp/raft
+`GetConfiguration`, documented as possibly uncommitted), the committed
+configuration reconstructed from the local log store at or below
+`commit_index`, `last_index`, desired replicas/generation, last successful
+desired read and its error, leader, term, indexes, keyring metadata
 (phase/term/digest/key IDs/count), install/recovery-read errors, and
-drain/tombstone state. Private keys, CA keys, PEM bodies, keyring JSON, bootstrap
-tokens, and Secret contents are never returned.
+drain/tombstone state. Private keys, CA keys, PEM bodies, keyring JSON,
+bootstrap tokens, and Secret contents are never returned.
+
+The two configuration views are deliberately separate. `latest_config.source`
+is `get_configuration`; `committed_config.source` is `log_store` and its
+`index` is the log index of the newest configuration entry at or below
+`commit_index`. When that entry has been compacted into a snapshot,
+`committed_config.available` is `false` with an `error`; the endpoint never
+substitutes the latest configuration for a committed one. `self_present` in
+each view is the allowlisted signal used to tell whether a draining pod
+observed its own removal before that removal committed.
 
 `GET /api/raft/metrics` (internal listener, `global:read`) serves the per-server
 Prometheus registry, including the upstream Raft lifecycle metrics plus

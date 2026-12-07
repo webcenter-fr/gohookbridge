@@ -11,6 +11,9 @@ type RaftStatus struct {
 	Generation        uint64
 	Ready             bool
 	Members           []RaftMemberStatus
+	LastIndex         uint64
+	Latest            RaftConfigView
+	Committed         RaftConfigView
 	DesiredReplicas   int
 	DesiredGeneration int64
 	LastDesiredReadAt time.Time
@@ -24,11 +27,27 @@ type RaftStatus struct {
 	Drain             RaftDrainStatus
 }
 
-// RaftMemberStatus is one committed Raft configuration member.
+// RaftMemberStatus is one Raft server as reported by a configuration view.
 type RaftMemberStatus struct {
 	ID       string
 	Address  string
 	Suffrage string
+}
+
+// RaftConfigView distinguishes the two configuration views that decide whether
+// a draining node may exit: "latest" is hashicorp/raft's GetConfiguration(),
+// which is explicitly documented as possibly uncommitted, and "committed" is
+// reconstructed from the local log store at or below commit_index. Available
+// is false when no committed configuration can be reconstructed (for example
+// when the entry was compacted into a snapshot); SelfPresent is only
+// meaningful for the view that produced it.
+type RaftConfigView struct {
+	Available   bool
+	Source      string
+	Index       uint64
+	SelfPresent bool
+	Members     []RaftMemberStatus
+	Error       string
 }
 
 // RaftKeyringStatus exposes only keyring metadata (IDs, phase, digest), never

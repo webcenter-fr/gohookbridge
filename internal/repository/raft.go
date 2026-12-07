@@ -63,6 +63,13 @@ type RaftStore struct {
 	draining  bool
 	drainMode string
 	drainErr  string
+
+	committedCfgMu    sync.Mutex
+	committedCfgFor   uint64
+	committedCfgIndex uint64
+	committedCfg      hraft.Configuration
+	committedCfgOK    bool
+	committedCfgErr   string
 }
 
 type RaftConfig struct {
