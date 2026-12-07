@@ -316,7 +316,20 @@ every log-capture error, then prints an H1–H5 classification.
 
 A leader that is removed during the shrink exits and the survivor stays
 leaderless until recovery; the higher grace does not change the ordering. The
-remaining supported contract is stepwise shrink with ordinal 0 as leader.
+intended remaining contract is stepwise shrink with ordinal 0 as leader, but the
+same recovery was observed on the 2→1 step.
+
+The same real-cluster gate proves the two independent regressions:
+
+- **Parallel cold start:** deleting all three Pod objects in one API call with
+  PVCs retained recreates three new UIDs, reforms quorum, keeps the exact
+  original member IDs and cluster identity, and serves a replicated write.
+- **Existing-Pod container restart:** killing PID 1 in one follower restarts the
+  container in place, keeps the Pod UID and exact membership, and preserves the
+  cluster identity.
+
+The healthy lifecycle test remains red solely because of the H2 shrink ordering,
+not because of cold start or plain container restarts.
 
 ### Admission guard audit and compliance
 
