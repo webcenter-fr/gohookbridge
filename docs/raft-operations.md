@@ -64,8 +64,8 @@ remainder (`drainBudget = grace - preStopWait - 10s`):
 
 - 60s grace, no wait → at most 50s drain + 10s cleanup (default).
 - 15s minimum grace → 5s drain + 10s cleanup.
-- 120s grace, no wait → 110s drain + 10s cleanup (H1 candidate, not default).
-- 180s grace, 100s wait → 70s drain + 10s cleanup (H4 candidate, not default).
+- 120s grace, no wait → 110s drain + 10s cleanup (H1 eliminated by D8; not default).
+- 180s grace, 100s wait → 70s drain + 10s cleanup (H4 not selected; not default).
 
 A non-zero preStop wait is accepted only as exactly 100s with exactly 180s of
 grace and must satisfy `preStopWait >= drainBudgetOfHigherOrdinal + 10s`
@@ -76,18 +76,41 @@ An ordinary restart transfers leadership best-effort and keeps the voter set
 unchanged. A scale-down waits for the committed removal and persists a
 `removed.json` tombstone; a retained PVC then rejoins cleanly.
 
-### Healthy shrink versus induced recovery
+### Healthy shrink versus induced recovery (D8: H2 selected)
 
 A healthy scale-down does not restart a surviving Ready Pod and does not trigger
 single-node recovery. Exactly one authorized recovery restart is expected only
 in the explicitly induced quorum-loss test and in the documented
-`spec.replicas == 1` collapse. Any survivor restart or recovery log during a
-scenario that claims a healthy direct shrink is a failure, not an accepted
-outcome. **Pending D8:** the H1/H4/H5 remedy branch and the direct 3→1/5→1
-contract remain unselected until the discriminating experiment runs on the real
-cluster.
+`spec.replicas == 1` collapse.
 
-### H4 partial serialization (conditional, pending D8)
+The D8 experiment ran on the ephemeral k3s gate at both 60s and 120s grace,
+three repetitions each. Every run converged only after the survivor became
+leaderless for the 60s `--raft-leader-wait-timeout`, restarted, and forced
+single-node recovery. The committed index did not advance during the leaderless
+window; it jumped only after recovery. The failure was identical at 60s and
+120s, so a larger drain budget (H1) is eliminated. The evidence matches **H2**:
+the removed leader self-removes without transferring leadership and exits before
+the survivor learns the removal.
+
+Consequently, until an upstream `go-raft` leader-self-removal fix is consumed:
+
+- **Direct multi-ordinal shrink is unsupported** (3→1, 5→1). Do not claim it.
+- **Stepwise shrink is the intended fallback**, but is not yet proven: the
+  canonical gate forced ordinal 0 to lead, shrank 3→2 cleanly, and still
+  observed the survivor become leaderless and recover on the 2→1 step. Treat
+  multi-ordinal shrink (direct or stepwise) as unverified until the upstream
+  ordering fix is consumed.
+- The canonical lifecycle gate keeps ordinal 0 as leader before the stepwise
+  sequence and fails on any survivor restart or recovery marker; it is expected
+  to stay red until the upstream fix, and that failure is the evidence, not a
+  test defect.
+- No downstream preStop membership controller, larger grace, or fixed sleep is
+  added to mask this upstream ordering defect.
+
+The 180s/100s H4 helper remains implemented but disabled; it was not selected by
+D8.
+
+### H4 partial serialization (implemented, not selected)
 
 When `server.raft.preStopWaitTimeoutSeconds=100`, `preStop` runs the
 `server raft-prestop` helper: it lists same-release server Pods, returns
@@ -97,7 +120,7 @@ failure or timeout it writes `/tmp/gohookbridge-raft-prestop-expired`, signals
 `SIGTERM`, and exits non-zero; the server consumes the marker, logs
 `preStop wait expired; proceeding with partial serialization`, and increments
 `gohookbridge_raft_prestop_wait_expired_total`. This is **partial
-serialization, not a guarantee**, and remains disabled until D8 selects H4.
+serialization, not a guarantee**, and remains disabled; D8 did not select H4.
 
 ## TLS modes
 
@@ -182,8 +205,9 @@ StatefulSet, and no active manual rotation.
 Supported normal operations: fresh bootstrap, ordered rolling restart, crash
 recreation, empty follower/ordinal-0 PVC replacement while quorum survives,
 replicas-only stepwise scale-up/down, retained-PVC rejoin, and three-phase TLS
-rotation. Direct multi-ordinal shrink (3→1/5→1) remains **pending D8**; use
-3→2→1 (or 5→4→3→2→1) until the evidence selects a remedy branch.
+rotation. Multi-ordinal shrink (direct 3→1/5→1 and, until proven, stepwise
+3→2→1) is **unsupported** under the D8-selected H2 contract until an upstream
+leader-self-removal fix is consumed.
 
 Not normal lifecycle operations (recovery only, explicit approval required):
 
@@ -260,27 +284,39 @@ The admin UI page `/admin/raft` refreshes this snapshot every 15 seconds.
   expr: increase(gohookbridge_raft_multi_ordinal_shrink_total[5m]) > 0
 ```
 
-### D8 discriminating experiment (not yet run)
+### D8 discriminating experiment (run; H2 selected)
 
-The direct 3→1 root cause remains unproven until this harness runs against a
-real cluster at both budget values:
+The harness ran three times at each grace value. See the result table below.
+It remains runnable for re-validation:
 
 ```shell
-# Against an install with server.terminationGracePeriodSeconds=60
+# Against an existing cluster at the matching grace value
 RAFT_K8S_E2E=1 RAFT_K8S_EXPERIMENT=1 RAFT_EXPERIMENT_GRACE=60 \
   go test -tags e2e -run TestRaftScaleDownExperimentE2E -v ./tests/integration
 
-# After an approved reinstall/upgrade with 120s grace
-RAFT_K8S_E2E=1 RAFT_K8S_EXPERIMENT=1 RAFT_EXPERIMENT_GRACE=120 \
-  go test -tags e2e -run TestRaftScaleDownExperimentE2E -v ./tests/integration
+# Ephemeral k3s gate: the module runs in the engine, so configure it through a
+# gitignored source file rather than a host environment variable.
+printf 'grace=60\nmode=experiment-only\n' > tmp/d8-experiment.conf
+dagger call -m dagger/gohookbridge raft-lifecycle --source . --version dev
+printf 'grace=120\nmode=experiment-only\n' > tmp/d8-experiment.conf
+dagger call -m dagger/gohookbridge raft-lifecycle --source . --version dev
+rm tmp/d8-experiment.conf
 ```
 
-Each invocation performs three measured `kubectl scale` 3→1 repetitions, forces
-highest-ordinal leadership only during setup, records exact old/new member IDs,
-leader, term, committed/applied indexes, desired generation/replicas, drain
+Each invocation performs three measured `kubectl scale` 3→1 repetitions, selects
+a removed (non-survivor) leader only during setup, records exact old/new member
+IDs, leader, term, committed/applied indexes, desired generation/replicas, drain
 results, pod termination timestamps, current/previous timestamped logs, and
-every log-capture error, then prints an H1–H5 classification. A non-reproducing
-run is inconclusive; no branch is selected from this text.
+every log-capture error, then prints an H1–H5 classification.
+
+| Grace | Reps failing | Survivor recovery | Terms (before→after) | Committed (before→after) | Classification |
+|---|---:|---:|---|---|---|
+| 60s | 3/3 | 3/3 | 3→4, 5→6, 7→8 | 27→34, 43→47, 56→57 | H1 signal, but same failure at 120s |
+| 120s | 3/3 | 3/3 | 3→4, 5→6, 7→8 | 30→34, 40→44, 53→58 | H2 (H1 eliminated) |
+
+A leader that is removed during the shrink exits and the survivor stays
+leaderless until recovery; the higher grace does not change the ordering. The
+remaining supported contract is stepwise shrink with ordinal 0 as leader.
 
 ### Admission guard audit and compliance
 
