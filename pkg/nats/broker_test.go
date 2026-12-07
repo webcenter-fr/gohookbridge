@@ -8,6 +8,19 @@ import (
 	"gotest.tools/v3/assert"
 )
 
+func TestBuildServerOptionsDisablesNATSSignalHandling(t *testing.T) {
+	cfg := Config{NodeID: "signals", Port: 4222}
+	opts, err := buildServerOptions(&cfg)
+	assert.NilError(t, err)
+	assert.Assert(t, opts.NoSigs, "the embedded NATS server must not install process-wide signal handlers")
+
+	// SetRoutes clones the options before ReloadOptions; the clone must keep
+	// NoSigs so a route update cannot re-enable the NATS handler.
+	next := opts.Clone()
+	next.Routes = nil
+	assert.Assert(t, next.NoSigs, "an options clone must preserve NoSigs")
+}
+
 func TestRingBufferAppendAndGet(t *testing.T) {
 	rb := NewRingBuffer(5, 0, time.Hour)
 

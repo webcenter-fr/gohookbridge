@@ -136,6 +136,10 @@ func buildServerOptions(cfg *Config) (*server.Options, error) {
 		Host:       "127.0.0.1",
 		Port:       cfg.Port,
 		Routes:     routes,
+		// The embedded server must not install its own signal handlers:
+		// nats-server exits the process from SIGTERM before Server.Run's Raft
+		// drain can finish. Server.Run is the single process-wide owner.
+		NoSigs: true,
 	}
 	if cfg.MaxPayload > 0 && cfg.MaxPayload <= math.MaxInt32 {
 		opts.MaxPayload = int32(cfg.MaxPayload)
