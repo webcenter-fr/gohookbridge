@@ -59,6 +59,7 @@ func TestServerRunOwnsSIGTERMWithEmbeddedNATS(t *testing.T) {
 			cmd.Stdout = &out
 			cmd.Stderr = &out
 			assert.NilError(t, cmd.Start())
+			t.Cleanup(func() { _ = cmd.Process.Kill() })
 
 			waitForOutput(t, cmd, &out, "HELPER_READY", 20*time.Second)
 			if mode == "external-sigterm" {
