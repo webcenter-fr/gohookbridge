@@ -67,7 +67,7 @@ func runHelmTemplate(t *testing.T, chartPath string, extraArgs ...string) (strin
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	args := append([]string{"template", "gohookbridge", chartPath}, extraArgs...)
+	args := append(helmTemplateDefaults(chartPath), extraArgs...)
 	cmd := exec.CommandContext(ctx, "helm", args...)
 	var stderr strings.Builder
 	cmd.Stdout = io.Discard
@@ -76,12 +76,56 @@ func runHelmTemplate(t *testing.T, chartPath string, extraArgs ...string) (strin
 	return stderr.String(), err
 }
 
+// helmTemplateDefaults makes offline rendering deterministic and advertises
+// the admission API that a supported cluster exposes (helm template does not
+// query discovery).
+func helmTemplateDefaults(chartPath string) []string {
+	return []string{
+		"template", "gohookbridge", chartPath,
+		"--namespace", "default",
+		"--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy",
+	}
+}
+
 // runHelmTemplateOut is like runHelmTemplate but also captures stdout.
 func runHelmTemplateOut(t *testing.T, chartPath string, extraArgs ...string) (string, string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	args := append([]string{"template", "gohookbridge", chartPath}, extraArgs...)
+	args := append(helmTemplateDefaults(chartPath), extraArgs...)
+	cmd := exec.CommandContext(ctx, "helm", args...)
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+// runHelmInstallDryRun renders the chart client-side and includes NOTES.
+func runHelmInstallDryRun(t *testing.T, chartPath string, extraArgs ...string) (string, string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	args := append([]string{
+		"install", "gohookbridge", chartPath,
+		"--dry-run=client",
+		"--namespace", "default",
+	}, extraArgs...)
+	cmd := exec.CommandContext(ctx, "helm", args...)
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+// runHelmTemplateRaw is the offline render without the admission API
+// advertisement, used to prove the fail-closed capability check.
+func runHelmTemplateRaw(t *testing.T, chartPath string, extraArgs ...string) (string, string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	args := append([]string{"template", "gohookbridge", chartPath, "--namespace", "default"}, extraArgs...)
 	cmd := exec.CommandContext(ctx, "helm", args...)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
@@ -189,6 +233,161 @@ func TestServerSAWritesOnlyManagedBootstrapSecret(t *testing.T) {
 				assert.Assert(t, verb != "*", "no wildcard Secret verb is allowed")
 			}
 		}
+	}
+}
+
+// TestRaftSecretAdmissionGuard proves the namespace-wide Secret create grant is
+// constrained by a decoded per-release ValidatingAdmissionPolicy and binding.
+func TestRaftSecretAdmissionGuard(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("the helm binary is not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	assert.NilError(t, err)
+	chartPath := filepath.Join(repoRoot, "helm", "gohookbridge")
+
+	_, statErr := os.Stat(filepath.Join(chartPath, "templates", "server-raft-bootstrap-secret.yaml"))
+	assert.Assert(t, errors.Is(statErr, os.ErrNotExist), "the empty bootstrap-Secret stub must stay deleted")
+
+	objects := renderObjects(t, chartPath)
+	const guardName = "gohookbridge-gohookbridge-default-raft-secret-create"
+	policy := findObject(t, objects, "ValidatingAdmissionPolicy", guardName)
+	assert.Equal(t, policy["apiVersion"], "admissionregistration.k8s.io/v1")
+	spec := asMap(t, policy["spec"])
+	assert.Equal(t, spec["failurePolicy"], "Fail")
+
+	rules := asSlice(t, asMap(t, spec["matchConstraints"])["resourceRules"])
+	assert.Equal(t, len(rules), 1)
+	rule := asMap(t, rules[0])
+	assert.DeepEqual(t, stringSlice(t, rule["apiGroups"]), []string{""})
+	assert.DeepEqual(t, stringSlice(t, rule["apiVersions"]), []string{"v1"})
+	assert.DeepEqual(t, stringSlice(t, rule["operations"]), []string{"CREATE"})
+	assert.DeepEqual(t, stringSlice(t, rule["resources"]), []string{"secrets"})
+
+	conditions := asSlice(t, spec["matchConditions"])
+	assert.Equal(t, len(conditions), 1)
+	condition := asMap(t, conditions[0])
+	assert.Equal(t, condition["name"], "release-server-service-account-only")
+	assert.Equal(t, condition["expression"],
+		"request.userInfo.username == 'system:serviceaccount:default:gohookbridge-gohookbridge'")
+
+	validations := asSlice(t, spec["validations"])
+	assert.Equal(t, len(validations), 1)
+	expression, ok := asMap(t, validations[0])["expression"].(string)
+	assert.Assert(t, ok, "validation expression must be a string")
+	for _, required := range []string{
+		`object.metadata.namespace == "default"`,
+		`object.metadata.name == "gohookbridge-gohookbridge-server-raft-keyring"`,
+		"!has(object.metadata.labels)",
+		`object.metadata.labels["app.kubernetes.io/name"] == "gohookbridge"`,
+		`object.metadata.labels["app.kubernetes.io/instance"] == "gohookbridge"`,
+		`object.metadata.labels["app.kubernetes.io/managed-by"] == "Helm"`,
+		`object.metadata.labels["app.kubernetes.io/component"] == "server"`,
+	} {
+		assert.Assert(t, strings.Contains(expression, required), "validation must contain %q:\n%s", required, expression)
+	}
+	assert.Equal(t, asMap(t, validations[0])["message"], "server ServiceAccount may create only the managed Raft bootstrap Secret")
+
+	binding := findObject(t, objects, "ValidatingAdmissionPolicyBinding", guardName)
+	assert.Equal(t, binding["apiVersion"], "admissionregistration.k8s.io/v1")
+	bindingSpec := asMap(t, binding["spec"])
+	assert.Equal(t, bindingSpec["policyName"], guardName)
+	assert.DeepEqual(t, stringSlice(t, bindingSpec["validationActions"]), []string{"Deny", "Audit"})
+
+	t.Run("disabled guard renders no policy and warns", func(t *testing.T) {
+		disabled := renderObjects(t, chartPath, "--set", "server.raft.secretCreateGuard.enabled=false")
+		assert.Assert(t, findObjectOptional(disabled, "ValidatingAdmissionPolicy", guardName) == nil)
+		assert.Assert(t, findObjectOptional(disabled, "ValidatingAdmissionPolicyBinding", guardName) == nil)
+		stdout, stderr, err := runHelmInstallDryRun(t, chartPath,
+			"--set", "server.raft.secretCreateGuard.enabled=false",
+		)
+		assert.NilError(t, err, "helm template failed:\n%s", stderr)
+		assert.Assert(t, strings.Contains(stdout, "secretCreateGuard.enabled=false"), "NOTES must warn:\n%s", stdout)
+	})
+
+	t.Run("external service account renders no policy", func(t *testing.T) {
+		external := renderObjects(t, chartPath, "--set", "serviceAccount.create=false")
+		assert.Assert(t, findObjectOptional(external, "ValidatingAdmissionPolicy", guardName) == nil)
+	})
+
+	t.Run("unsupported admission API fails the render", func(t *testing.T) {
+		_, stderr, err := runHelmTemplateRaw(t, chartPath)
+		assert.Assert(t, err != nil, "the guard must fail closed without the admission API")
+		assert.Assert(t, strings.Contains(stderr, "secretCreateGuard requires the admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy API"), "stderr must explain the capability:\n%s", stderr)
+	})
+
+	t.Run("schema rejects preStop drift", func(t *testing.T) {
+		_, stderr, err := runHelmTemplateOut(t, chartPath, "--set", "server.raft.preStopWaitTimeoutSeconds=50")
+		assert.Assert(t, err != nil, "an unsupported wait must be rejected by the schema")
+		assert.Assert(t, strings.Contains(stderr, "preStopWaitTimeoutSeconds") || strings.Contains(stderr, "must be one of"), "stderr must explain the rejection:\n%s", stderr)
+	})
+}
+
+// TestRaftPreStopBudgetRendering asserts the rendered zero-wait and H4
+// grace/wait/drain/cleanup numbers and the serialization inequality.
+func TestRaftPreStopBudgetRendering(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("the helm binary is not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	assert.NilError(t, err)
+	chartPath := filepath.Join(repoRoot, "helm", "gohookbridge")
+
+	defaults := renderObjects(t, chartPath)
+	defaultSts := findObject(t, defaults, "StatefulSet", "gohookbridge-gohookbridge-server")
+	defaultPodSpec := asMap(t, asMap(t, asMap(t, defaultSts["spec"])["template"])["spec"])
+	assert.Equal(t, defaultPodSpec["terminationGracePeriodSeconds"], float64(60))
+	defaultArgs := stringSlice(t, serverContainer(t, defaultSts)["args"])
+	assert.Assert(t, !hasArg(defaultArgs, "--raft-prestop-wait-timeout"), "the zero-wait default renders no preStop flag")
+	defaultCommand := stringSlice(t, asMap(t, asMap(t, asMap(t, serverContainer(t, defaultSts)["lifecycle"])["preStop"])["exec"])["command"])
+	assert.DeepEqual(t, defaultCommand, []string{"/bin/sh", "-c", "kill -TERM 1"})
+
+	h4 := renderObjects(t, chartPath,
+		"--set", "server.terminationGracePeriodSeconds=180",
+		"--set", "server.raft.preStopWaitTimeoutSeconds=100",
+	)
+	sts := findObject(t, h4, "StatefulSet", "gohookbridge-gohookbridge-server")
+	spec := asMap(t, sts["spec"])
+	podSpec := asMap(t, asMap(t, spec["template"])["spec"])
+	assert.Equal(t, podSpec["terminationGracePeriodSeconds"], float64(180))
+	container := serverContainer(t, sts)
+	args := stringSlice(t, container["args"])
+	assert.Equal(t, argValue(args, "--raft-prestop-wait-timeout"), "100s")
+	assert.Equal(t, argValue(args, "--raft-termination-grace-period"), "180s")
+
+	command := stringSlice(t, asMap(t, asMap(t, asMap(t, container["lifecycle"])["preStop"])["exec"])["command"])
+	joined := strings.Join(command, " ")
+	assert.Assert(t, strings.Contains(joined, "server raft-prestop"))
+	assert.Assert(t, strings.Contains(joined, "--timeout 100s"))
+	assert.Assert(t, !strings.Contains(joined, "sleep"))
+
+	const grace, wait, cleanup = 180, 100, 10
+	drain := grace - wait - cleanup
+	assert.Equal(t, drain, 70)
+	assert.Assert(t, wait >= drain+10, "preStop wait must cover the higher-ordinal drain + 10s margin")
+
+	assert.Assert(t, !roleAllowsPodsList(t, findObject(t, defaults, "Role", "gohookbridge-gohookbridge-server")),
+		"the zero-wait preStop must not request Pod list")
+	assert.Assert(t, roleAllowsPodsList(t, findObject(t, h4, "Role", "gohookbridge-gohookbridge-server")),
+		"the H4 preStop helper needs Pod list to observe higher ordinals")
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr bool
+	}{
+		{name: "H4 wait requires H4 grace", args: []string{"--set", "server.terminationGracePeriodSeconds=120", "--set", "server.raft.preStopWaitTimeoutSeconds=100"}, wantErr: true},
+		{name: "unsupported wait", args: []string{"--set", "server.terminationGracePeriodSeconds=180", "--set", "server.raft.preStopWaitTimeoutSeconds=50"}, wantErr: true},
+		{name: "H4 combination renders", args: []string{"--set", "server.terminationGracePeriodSeconds=180", "--set", "server.raft.preStopWaitTimeoutSeconds=100"}, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, stderr, err := runHelmTemplateOut(t, chartPath, tc.args...)
+			if tc.wantErr {
+				assert.Assert(t, err != nil, "render must fail:\n%s", stderr)
+				return
+			}
+			assert.NilError(t, err, "render must succeed:\n%s", stderr)
+		})
 	}
 }
 
@@ -546,6 +745,17 @@ func hasArg(args []string, flag string) bool {
 	for _, arg := range args {
 		if arg == flag || strings.HasPrefix(arg, flag+"=") {
 			return true
+		}
+	}
+	return false
+}
+
+func roleAllowsPodsList(t *testing.T, role map[string]any) bool {
+	t.Helper()
+	for _, raw := range asSlice(t, role["rules"]) {
+		rule := asMap(t, raw)
+		if resources := stringSlice(t, rule["resources"]); len(resources) == 1 && resources[0] == "pods" {
+			return containsString(stringSlice(t, rule["verbs"]), "list")
 		}
 	}
 	return false
