@@ -81,63 +81,77 @@ An ordinary restart transfers leadership best-effort and keeps the voter set
 unchanged. A scale-down waits for the committed removal and persists a
 `removed.json` tombstone; a retained PVC then rejoins cleanly.
 
-### Healthy shrink versus induced recovery (D8: exit-before-commit defect; upstream fix required)
+### Healthy shrink versus induced recovery (D8: a downstream process-exit race masks the upstream drain hazard)
 
 A healthy scale-down does not restart a surviving Ready Pod and does not trigger
 single-node recovery. Exactly one authorized recovery restart is expected only
 in the explicitly induced quorum-loss test and in the documented
 `spec.replicas == 1` collapse.
 
-The D8 experiment ran on the ephemeral k3s gate at both 60s and 120s grace,
-three repetitions each. Every run converged only after the survivor became
-leaderless for the 60s `--raft-leader-wait-timeout`, restarted, and forced
-single-node recovery. The committed index did not advance during the leaderless
-window; it jumped only after recovery. The failure was identical at 60s and
-120s — including the run whose removed leader was the highest ordinal — so a
-larger drain budget (H1-as-grace-too-short) is eliminated.
+The D8 experiment ran on the ephemeral k3s gate at 60s and 120s grace (three
+repetitions each). The current 120s run also added the stepwise 3→2→1 variant
+with ordinal 0 leading, a 100ms drain-status poll per Pod, and pre-opened
+followed log streams. Results:
 
-The harness classified every repetition as
-`H1-exit-before-commit-or-drain-timeout` (the full logs are the record; the
-`H2Evidence` shortcut was added afterwards and was never the printed
-classification). Two pieces of raw evidence bound the mechanism:
+- **Direct 3→1: 3/3 failed.** Both removed Pods were gone ~5ms after SIGTERM,
+  the survivor stayed leaderless for the full 60s
+  `--raft-leader-wait-timeout`, restarted, and only then observed a one-voter
+  configuration. The failure is identical at 60s and 120s, so a larger drain
+  budget (H1-as-grace-too-short) is eliminated.
+- **Stepwise 3→2→1: 3/3 succeeded.** The 3→2 step converged in 4–7s; the 2→1
+  step kept ordinal 0 leading, did not change the term, advanced the commit
+  index, and did not restart the survivor. The removed follower had replicated
+  and acknowledged the removal entry before it exited, so the leader committed
+  it afterwards (commit needs a majority to have stored the entry, not to be
+  alive).
 
-- One 120s repetition shows the removed leader's **own** removal committing
-  within ~150 ms of the scale while it was still leader, so a blanket
-  "remove self while leader failed" (pure H2) is not what every run shows.
-- The stepwise 2→1 run — ordinal 0 leading, so **no leader is removed at all**
-  — fails the same way: the removed follower's container terminates within
-  ~1 s of SIGTERM, no one-voter configuration is ever committed, and the
-  survivor is leaderless until recovery. A removed follower therefore exits
-  before its removal commits, a defect the leader-self-removal framing does
-  not cover.
+The decisive finding is that the Raft drain **never runs** in the removed Pods:
 
-What is code-confirmed upstream (`go-raft` `node_shutdown.go`) is that a
-removed node in the scale-down path never attempts
-`TransferLeadership`, and a draining leader stops reconciling membership
-(`startJoinLoop` skips draining nodes). What the runs prove is that some
-drain path lets a removed pod — leader or follower — exit before the committed
-configuration drops it, and once the remaining configuration falls below
-quorum the removal can no longer commit and only single-node recovery
-converges. Until upstream answers which drain branch exits early
-(`refreshDesiredPeers` error, a stale desired read, or a premature
-`IsRemoved`), treat the exact branch of the exit-before-commit defect as
-**not fully classified**: H2's no-transfer ordering is real and necessary in
-the direct case, but the 2→1 evidence shows it is not sufficient.
+```text
+shutdown observed; draining raft before HTTP shutdown
+[1] [INF] Trapped "terminated" signal
+[1] [INF] Initiating Shutdown...
+[1] [INF] Server Exiting..
+```
 
-Consequently, until an upstream `go-raft` drain/removal fix is consumed:
+That is 0.7ms from drain entry to process exit. No `RAFT_DRAIN_STATE phase=exit`
+and no `raft drain completed (mode=...)` line appears; the first authenticated
+status poll at +100ms is refused (`connection refused`) in every repetition. The
+embedded NATS server is started without `NoSigs` (`pkg/nats/broker.go`), and
+nats-server installs its own SIGTERM handler that calls `os.Exit(0)`
+(`nats-server v2.11.15 server/signal.go`). The process is destroyed while
+`internal/server.Server.Run`'s drain goroutine is still starting. A local
+SIGTERM reproduction of the same binary completed the drain in only 3 of 10
+runs; all 10 exited with code 0 within 3–5ms after the NATS trap.
 
+Consequences:
+
+- Branch (a) (`refreshDesiredPeers` error), branch (b) (stale desired read), and
+  branch (c) (premature `IsRemoved()` on an uncommitted configuration) are all
+  **excluded as the observed exit trigger**: the drain call does not return, and
+  the 100ms `IsRemoved` ticker cannot fire.
+- The upstream `GetConfiguration()`-based `IsRemoved()` and removed-checker
+  remain a real code-level hazard (`go-raft@v1.0.1 node.go:968-979`,
+  `node_membership.go:376-393`, `node_shutdown.go:100-113`; hashicorp/raft
+  documents `GetConfiguration` as possibly uncommitted). They are simply not
+  reachable while the process exits first, and must be re-tested after the
+  signal handling is corrected.
 - **Direct multi-ordinal shrink is unsupported** (3→1, 5→1). Do not claim it.
-- **Stepwise shrink is the intended fallback**, but is not yet proven: the
-  canonical gate forced ordinal 0 to lead, shrank 3→2 cleanly, and still
-  observed the survivor become leaderless and recover on the 2→1 step. Treat
-  multi-ordinal shrink (direct or stepwise) as unverified until the upstream
-  ordering fix is consumed.
+- **Stepwise shrink is timing-dependent**: it passed 3/3 in this run, but the
+  same process-exit race loses if the follower has not acknowledged the removal
+  entry before termination. It is not yet a supported claim.
 - The canonical lifecycle gate keeps ordinal 0 as leader before the stepwise
-  sequence and fails on any survivor restart or recovery marker; it is expected
-  to stay red until the upstream fix, and that failure is the evidence, not a
-  test defect.
+  sequence and fails on any survivor restart or recovery marker. It stays red;
+  that failure remains the evidence, not a test defect.
 - No downstream preStop membership controller, larger grace, or fixed sleep is
-  added to mask this upstream ordering defect.
+  added. Correcting the embedded NATS signal handling (`NoSigs: true` and a
+  single process-wide signal owner) is a prerequisite for observing the upstream
+  drain defect, but it is intentionally **not** applied in this evidence cycle.
+
+The `GET /api/raft/status` route now exposes both configuration views
+(`latest_config` from `GetConfiguration` and `committed_config` reconstructed
+from the log store at or below `commit_index`) plus `last_index`, so the
+decisive comparison is available once the drain actually runs.
 
 The 180s/100s H4 helper remains implemented but disabled; it was not selected by
 D8.
@@ -335,23 +349,24 @@ It remains runnable for re-validation:
 
 ```shell
 # Against an existing cluster at the matching grace value
-RAFT_K8S_E2E=1 RAFT_K8S_EXPERIMENT=1 RAFT_EXPERIMENT_GRACE=60 \
-  go test -tags e2e -run TestRaftScaleDownExperimentE2E -v ./tests/integration
+RAFT_K8S_E2E=1 RAFT_K8S_EXPERIMENT=1 RAFT_EXPERIMENT_GRACE=120 \
+  go test -tags e2e -v -timeout 45m \
+  -run 'TestRaft(ScaleDown|StepwiseScaleDown)ExperimentE2E' ./tests/integration
 
 # Ephemeral k3s gate: the module runs in the engine, so configure it through a
 # gitignored source file rather than a host environment variable.
-printf 'grace=60\nmode=experiment-only\n' > tmp/d8-experiment.conf
-dagger call -m dagger/gohookbridge raft-lifecycle --source . --version dev
 printf 'grace=120\nmode=experiment-only\n' > tmp/d8-experiment.conf
 dagger call -m dagger/gohookbridge raft-lifecycle --source . --version dev
 rm tmp/d8-experiment.conf
 ```
 
-Each invocation performs three measured `kubectl scale` 3→1 repetitions, selects
-a removed (non-survivor) leader only during setup, records exact old/new member
-IDs, leader, term, committed/applied indexes, desired generation/replicas, drain
-results, pod termination timestamps, current/previous timestamped logs, and
-every log-capture error, then prints an H1–H5 classification.
+Each invocation performs three measured `kubectl scale` 3→1 repetitions and
+three stepwise 3→2→1 repetitions (ordinal 0 leading), selects a removed
+(non-survivor) leader only during setup, opens a followed log stream and a Pod
+watch before scaling, polls every Pod's authenticated status every 100ms, and
+records exact old/new member IDs, leader, term, indexes, desired
+generation/replicas, both configuration views, pod termination timestamps, and
+every log-capture error.
 
 | Grace | Reps failing | Survivor recovery | Terms (before→after) | Committed (before→after) | Printed classification |
 |---|---:|---:|---|---|---|
@@ -377,8 +392,9 @@ The same real-cluster gate proves the two independent regressions:
   container in place, keeps the Pod UID and exact membership, and preserves the
   cluster identity.
 
-The healthy lifecycle test remains red solely because of the H2 shrink ordering,
-not because of cold start or plain container restarts.
+The lifecycle gate remains red on the multi-ordinal shrink path, not because of
+cold start or plain container restarts. The observed trigger is the embedded NATS
+process exit, with the upstream drain hazard still unexercised behind it.
 
 ### Admission guard audit and compliance
 
