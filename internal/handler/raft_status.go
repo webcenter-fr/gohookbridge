@@ -31,6 +31,7 @@ type RaftStatusResponse struct {
 	DesiredReadError  string             `json:"desired_read_error,omitempty"`
 	LeaderID          string             `json:"leader_id,omitempty"`
 	LeaderAddress     string             `json:"leader_address,omitempty"`
+	Term              uint64             `json:"term"`
 	AppliedIndex      uint64             `json:"applied_index"`
 	CommittedIndex    uint64             `json:"committed_index"`
 	Keyring           RaftKeyringStatus  `json:"keyring"`
@@ -98,6 +99,7 @@ func toRaftStatusResponse(status domain.RaftStatus) RaftStatusResponse {
 		DesiredReadError:  status.DesiredReadError,
 		LeaderID:          status.LeaderID,
 		LeaderAddress:     status.LeaderAddress,
+		Term:              status.Term,
 		AppliedIndex:      status.AppliedIndex,
 		CommittedIndex:    status.CommittedIndex,
 		Keyring: RaftKeyringStatus{

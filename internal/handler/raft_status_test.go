@@ -54,6 +54,7 @@ func TestToRaftStatusResponseNeverEmitsNullMembers(t *testing.T) {
 		LastDesiredReadAt: readAt,
 		LeaderID:          "sts-0",
 		LeaderAddress:     "sts-0:6001",
+		Term:              7,
 		AppliedIndex:      10,
 		CommittedIndex:    10,
 		Keyring: domain.RaftKeyringStatus{
@@ -77,6 +78,7 @@ func TestToRaftStatusResponseNeverEmitsNullMembers(t *testing.T) {
 	assert.Assert(t, ok, "members must encode as an array")
 	assert.Equal(t, len(members), 0)
 	assert.Equal(t, decoded["node_id"], "sts-0")
+	assert.Equal(t, decoded["term"], float64(7))
 
 	text := string(raw)
 	for _, forbidden := range []string{"ca.key", "key_pem", "PRIVATE KEY", "token", "secret", "keyring.json"} {

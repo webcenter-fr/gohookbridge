@@ -46,6 +46,15 @@ func (rs *RaftStore) RaftStatus(ctx context.Context) (domain.RaftStatus, error) 
 	}
 
 	status.LeaderAddress, status.LeaderID = rs.node.LeaderWithID()
+	termRaw, ok := rs.node.Stats()["term"]
+	if !ok || termRaw == "" {
+		return status, fmt.Errorf("read raft term: missing from node stats")
+	}
+	term, err := strconv.ParseUint(termRaw, 10, 64)
+	if err != nil {
+		return status, fmt.Errorf("read raft term %q: %w", termRaw, err)
+	}
+	status.Term = term
 	status.AppliedIndex = rs.node.AppliedIndex()
 	status.CommittedIndex = rs.node.CommittedIndex()
 

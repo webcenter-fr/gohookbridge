@@ -17,6 +17,7 @@ type RaftStatus struct {
 	DesiredReadError  string
 	LeaderID          string
 	LeaderAddress     string
+	Term              uint64
 	AppliedIndex      uint64
 	CommittedIndex    uint64
 	Keyring           RaftKeyringStatus
