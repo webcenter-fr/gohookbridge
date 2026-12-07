@@ -1,7 +1,10 @@
-# go-raft drain defect: leading hypothesis refuted; observed defect is a downstream SIGTERM race
+# go-raft drain defect: NATS SIGTERM race fixed; direct 3→1 exposes leader-self-removal ordering
 
-**Status:** evidence document. No upstream or downstream behaviour was changed in
-this cycle; the scale-down lifecycle gate is still red.
+**Status:** the downstream SIGTERM race is fixed (`NoSigs: true`, single signal
+owner in `Server.Run`). The canonical lifecycle gate is still red on direct 3→1
+with a removed leader, now for a distinct upstream leader-handoff defect (H2);
+the `IsRemoved`/uncommitted-`GetConfiguration` hazard remains latent and is
+still documented below. No downstream workaround is added.
 
 ## Versions
 
@@ -359,3 +362,101 @@ termination output; it is also why the `Server Exiting..` lines are available.
 - No secrets, cluster credentials, or internal hostnames are included.
 - No product code, test assertion, or upstream module was changed to make the
   gate green.
+
+## 10. Post-fix addendum: the SIGTERM race is gone, H2 is now observable
+
+**Downstream change applied in this cycle:** the embedded nats-server is created
+with `NoSigs: true` (`pkg/nats/broker.go`), so it no longer installs SIGTERM/
+SIGINT/SIGHUP handlers. `internal/server.Server.Run` remains the single
+process-wide owner; `terminateSelf()` still sends SIGTERM to the same process and
+flows through it. A subprocess regression test starts the real embedded NATS
+server and proves a SIGTERM (external or `terminateSelf`) does not exit the
+process before the drain completes; a cluster harness assertion now requires
+`RAFT_DRAIN_STATE phase=enter`, `phase=exit`, and `raft drain completed` in every
+removed Pod's followed log stream.
+
+### 10.1 Canonical gate: direct 3→1 fails after the drain runs
+
+The post-fix canonical run (`dagger call ... raft-lifecycle --source . --version
+dev`, grace 60, removed leader selected during setup) now shows the drain running
+to completion in the removed leader and timing out in the removed follower:
+
+```text
+# removed follower gohookbridge-server-2
+19:03:50.807575296Z RAFT_DRAIN_STATE phase=enter node_id=gohookbridge-server-2 mode="" drain_error="" is_removed=false latest_self=true committed_available=true committed_self=true committed_config_index=8 commit_index=17 last_index=17 applied_index=17 tombstone=false
+...
+19:04:40.807838090Z RAFT_DRAIN_STATE phase=exit node_id=gohookbridge-server-2 mode="" drain_error="drain: wait for self removal: context deadline exceeded" is_removed=false latest_self=true committed_available=true committed_self=true committed_config_index=18 commit_index=19 last_index=19 applied_index=19 tombstone=false
+19:04:40.807887871Z WARNING: raft drain (): drain: wait for self removal: context deadline exceeded
+19:04:40.808929967Z [1] [INF] Initiating Shutdown...
+19:04:40.813516117Z [1] [INF] Server Exiting..
+```
+
+The follower waited the whole 50s drain budget and exited because its own
+removal never committed; it was **not** a premature `IsRemoved()` read
+(`is_removed=false`, `latest_self=true`, and the committed configuration still
+contained self). The harness fails with:
+
+```text
+removed Pod gohookbridge-server-2 must log "raft drain completed" before termination
+```
+
+### 10.2 The decisive 120s experiment: H2 in 3/3 direct repetitions
+
+The post-fix 120s D8 experiment (three direct 3→1 repetitions, removed leader
+selected during setup) classifies `H2-leader-self-removal` in **3/3** runs. A
+representative transition sequence (rep 2) is:
+
+| Time (UTC) | Members | Leader | Term | Committed |
+|---|---|---|---|---|
+| 19:18:25.9 | 0,1,2 | server-1 | 6 | 36 |
+| 19:18:26.1 | 0,2 | server-1 | 6 | 42 |
+| 19:18:41.8 | 0,2 | (none) | 6 | 42 |
+| 19:18:48.5 | 0,2 | **server-2** | 7 | 44 |
+| 19:20:16 | server-2 container terminated | | | |
+| 19:20:29–19:20:42 | 0,2 | (none) | 7 | 44 |
+| 19:21:40 | survivor server-0 recovery restart | | | |
+| 19:21:53.0 | 0 | server-0 | 8 | 48 |
+
+That is: the removed leader (server-1) removes itself and exits; the remaining
+removed follower (server-2) wins the next election, but never removes itself, so
+the configuration stays `{0,2}` for ~90s until it exits. The survivor then has no
+quorum and only recovers by the authorized single-node restart.
+
+### 10.3 Code-level mechanism (upstream)
+
+`DrainForShutdown` only calls `RemoveServer(self)` when the node is leader **at
+drain entry**:
+
+```go
+// go-raft v1.0.1 node_shutdown.go:92-99
+if n.IsLeader() {
+    if err := n.RemoveServer(n.nodeID, timeout); err != nil {
+        n.logger.Warn("drain: remove self while leader failed; waiting for leader", ...)
+    }
+}
+```
+
+The membership reconciliation loop is disabled while draining:
+
+```go
+// go-raft v1.0.1 node_membership.go:311
+if !leader || n.draining.Load() {
+    continue
+}
+```
+
+A follower that becomes leader after the original leader self-removes therefore
+cannot complete its own scale-down removal. This is the H2 leader-handoff defect,
+distinct from the `IsRemoved()`/uncommitted-`GetConfiguration` hazard in sections
+1 and 5. The latter is still latent: no run has observed `is_removed=true` while
+the committed configuration still contained self.
+
+### 10.4 Disposition
+
+- The downstream signal fix is kept; it is required and independently tested.
+- Direct 3→1 with a removed leader remains **failing** in the canonical gate.
+  The harness assertion is not relaxed and no retry is added.
+- No downstream workaround is introduced for the H2 or `IsRemoved` upstream
+  defects in this cycle. The upstream fix should let a draining node that becomes
+  leader remove itself, or transfer leadership to a desired survivor before the
+  leader removes itself.
