@@ -160,7 +160,7 @@ func (c *e2eCluster) experimentSnapshot(ctx context.Context, pods []corev1.Pod) 
 				evidence.Draining = status.Drain.Draining
 				evidence.Removed = status.Drain.Removed
 				evidence.TombstonePresent = status.Drain.TombstonePresent
-				if snapshot.LeaderID == "" {
+				if snapshot.Members == nil {
 					snapshot.Members = memberIDs(status)
 					snapshot.LeaderID = status.LeaderID
 					snapshot.Term = status.Term
