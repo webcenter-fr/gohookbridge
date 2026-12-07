@@ -173,9 +173,12 @@ const raftLifecycleAdminPassword = "DaggerRaftLifecycle!2026" //nolint:gosec // 
 // RaftLifecycleHelmValues renders the three-replica managed-TLS values used by
 // the raft-lifecycle Dagger gate. pkiMode is "self-signed" or "shared-ca";
 // rotation is short so a run can observe STAGED/ACTIVE_DUAL/prune.
-func RaftLifecycleHelmValues(repos ImageRepositories, version, channelID, pkiMode string) (string, error) {
+func RaftLifecycleHelmValues(repos ImageRepositories, version, channelID, pkiMode string, graceSeconds int) (string, error) {
 	if pkiMode != "self-signed" && pkiMode != "shared-ca" {
 		return "", fmt.Errorf("invalid pkiMode %q", pkiMode)
+	}
+	if graceSeconds != 60 && graceSeconds != 120 && graceSeconds != 180 {
+		return "", fmt.Errorf("graceSeconds must be 60, 120, or 180, got %d", graceSeconds)
 	}
 	values := map[string]any{
 		"fullnameOverride": e2eReleaseName,
@@ -185,7 +188,7 @@ func RaftLifecycleHelmValues(repos ImageRepositories, version, channelID, pkiMod
 				"repository": repos.Server,
 				"tag":        version,
 			},
-			"terminationGracePeriodSeconds": 60,
+			"terminationGracePeriodSeconds": graceSeconds,
 			"raft": map[string]any{
 				"tls": map[string]any{
 					"enabled":               true,

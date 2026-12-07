@@ -280,7 +280,7 @@ func TestVerifyIngressScript(t *testing.T) {
 
 func TestRaftLifecycleHelmValues(t *testing.T) {
 	repos := ImageRepositories{Server: "registry:5000/gohookbridge", Client: "c", Proxy: "p"}
-	rendered, err := RaftLifecycleHelmValues(repos, "dev", "raft-lifecycle", "shared-ca")
+	rendered, err := RaftLifecycleHelmValues(repos, "dev", "raft-lifecycle", "shared-ca", 60)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestRaftLifecycleHelmValues(t *testing.T) {
 	if tls["rotationPeriod"] != "20s" || tls["rotationCheckInterval"] != "1s" {
 		t.Fatalf("rotation values not short: %+v", tls)
 	}
-	if _, err := RaftLifecycleHelmValues(repos, "dev", "c", "bogus"); err == nil {
+	if _, err := RaftLifecycleHelmValues(repos, "dev", "c", "bogus", 60); err == nil {
 		t.Fatal("invalid pkiMode must fail")
 	}
 }

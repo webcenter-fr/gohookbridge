@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"dagger/gohookbridge/internal/dagger"
@@ -42,25 +43,37 @@ func (m *Gohookbridge) RaftLifecycle(
 		return "", fmt.Errorf("upgrade matrix for previous app %q / chart %q is approval-gated and is not executed by this run", previousVersion, previousChartVersion)
 	}
 
+	// The D8 discriminating experiment is opt-in so the canonical gate stays a
+	// healthy-lifecycle gate. The caller drops a tmp/d8-experiment.conf file
+	// into the source tree (tmp/ is gitignored) with grace=60|120|180 and
+	// mode=experiment or experiment-only. Module functions execute in the
+	// engine, so a host environment variable cannot configure them.
+	graceSeconds, experimentMode, experimentOnly, err := readExperimentConfig(ctx, source)
+	if err != nil {
+		return "", err
+	}
+
 	nonce, err := pipeline.NewRunNonce()
 	if err != nil {
 		return "", err
 	}
 	sections := []pipeline.ReportSection{{
 		Title: "Inputs",
-		Body:  fmt.Sprintf("- Version: %s\n- Lifecycle: managed self-signed, 3 replicas\n- Cluster: %s", resolved, k3sImage),
+		Body:  fmt.Sprintf("- Version: %s\n- Lifecycle: managed self-signed, 3 replicas\n- Grace: %ds\n- Mode: %s\n- Cluster: %s", resolved, graceSeconds, raftRunMode(experimentMode, experimentOnly), k3sImage),
 	}}
 
-	// Focused fallback tests in a container (not the host).
-	testContainer := pipelineGoContainer(source, nonce).
-		WithExec([]string{"go", "test", "-race", "./internal/repository", "./internal/server", "./pkg/nats"},
-			dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
-	testOut, err := combinedOutput(ctx, testContainer)
-	if err != nil {
-		sections = append(sections, pipeline.ReportSection{Title: "Focused tests", Body: "FAILED\n\n```text\n" + testOut + "\n```"})
-		return pipeline.BuildReport(sections...), fmt.Errorf("focused race tests: %w", err)
+	if !experimentOnly {
+		// Focused fallback tests in a container (not the host).
+		testContainer := pipelineGoContainer(source, nonce).
+			WithExec([]string{"go", "test", "-race", "./internal/repository", "./internal/server", "./pkg/nats"},
+				dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
+		testOut, err := combinedOutput(ctx, testContainer)
+		if err != nil {
+			sections = append(sections, pipeline.ReportSection{Title: "Focused tests", Body: "FAILED\n\n```text\n" + testOut + "\n```"})
+			return pipeline.BuildReport(sections...), fmt.Errorf("focused race tests: %w", err)
+		}
+		sections = append(sections, pipeline.ReportSection{Title: "Focused tests", Body: "PASSED\n\n```text\n" + testOut + "\n```"})
 	}
-	sections = append(sections, pipeline.ReportSection{Title: "Focused tests", Body: "PASSED\n\n```text\n" + testOut + "\n```"})
 
 	registrySvc, err := startRegistry(ctx)
 	if err != nil {
@@ -83,7 +96,7 @@ func (m *Gohookbridge) RaftLifecycle(
 		Server: localRegistryHost + "/" + localRepositoryName(""),
 		Client: localRegistryHost + "/" + localRepositoryName("-client"),
 		Proxy:  localRegistryHost + "/" + localRepositoryName("-proxy"),
-	}, resolved, "raft-lifecycle", "self-signed")
+	}, resolved, "raft-lifecycle", "self-signed", graceSeconds)
 	if err != nil {
 		return "", err
 	}
@@ -117,32 +130,62 @@ func (m *Gohookbridge) RaftLifecycle(
 		return "", fmt.Errorf("publish e2e image to the in-pipeline registry: %w", err)
 	}
 
-	jobFile := dag.Directory().WithNewFile("e2e-job.yaml", fmt.Sprintf(e2eJobManifest,
-		localRegistryHost+"/"+localRepositoryName("-e2e")+":"+resolved)).
-		File("e2e-job.yaml")
-	apply := kubectlExec(k3s, kubeconfig, nonce).
-		WithFile("/e2e-job.yaml", jobFile).
-		WithExec([]string{"kubectl", "apply", "-f", "/e2e-job.yaml"},
-			dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
-	if out, err := combinedOutput(ctx, apply); err != nil {
-		sections = append(sections, pipeline.ReportSection{
-			Title: "Lifecycle matrix",
-			Body:  fmt.Sprintf("apply e2e job FAILED\n\n```text\n%s\n```\n\n%s", out, collectDiagnostics(ctx, kubeconfig, nonce)),
-		})
-		return pipeline.BuildReport(sections...), fmt.Errorf("apply e2e job: %w", err)
+	e2eImageRef := localRegistryHost + "/" + localRepositoryName("-e2e") + ":" + resolved
+
+	if !experimentOnly {
+		jobFile := dag.Directory().WithNewFile("e2e-job.yaml", fmt.Sprintf(e2eJobManifest, e2eImageRef)).
+			File("e2e-job.yaml")
+		apply := kubectlExec(k3s, kubeconfig, nonce).
+			WithFile("/e2e-job.yaml", jobFile).
+			WithExec([]string{"kubectl", "apply", "-f", "/e2e-job.yaml"},
+				dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
+		if out, err := combinedOutput(ctx, apply); err != nil {
+			sections = append(sections, pipeline.ReportSection{
+				Title: "Lifecycle matrix",
+				Body:  fmt.Sprintf("apply e2e job FAILED\n\n```text\n%s\n```\n\n%s", out, collectDiagnostics(ctx, kubeconfig, nonce)),
+			})
+			return pipeline.BuildReport(sections...), fmt.Errorf("apply e2e job: %w", err)
+		}
+
+		wait := kubectlExec(k3s, kubeconfig, nonce).
+			WithExec([]string{"sh", "-c", jobWaitScript("raft-lifecycle-e2e", 1560)}, dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
+		e2eOut, e2eErr := combinedOutput(ctx, wait)
+		if e2eErr != nil {
+			sections = append(sections, pipeline.ReportSection{
+				Title: "Lifecycle matrix",
+				Body:  "FAILED\n\n```text\n" + e2eOut + "\n```\n\n" + collectDiagnostics(ctx, kubeconfig, nonce),
+			})
+			return pipeline.BuildReport(sections...), fmt.Errorf("raft lifecycle matrix: %w", e2eErr)
+		}
+		sections = append(sections, pipeline.ReportSection{Title: "Lifecycle matrix", Body: "PASSED\n\n```text\n" + e2eOut + "\n```"})
 	}
 
-	wait := kubectlExec(k3s, kubeconfig, nonce).
-		WithExec([]string{"sh", "-c", e2eWaitScript}, dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
-	e2eOut, e2eErr := combinedOutput(ctx, wait)
-	if e2eErr != nil {
-		sections = append(sections, pipeline.ReportSection{
-			Title: "Lifecycle matrix",
-			Body:  "FAILED\n\n```text\n" + e2eOut + "\n```\n\n" + collectDiagnostics(ctx, kubeconfig, nonce),
-		})
-		return pipeline.BuildReport(sections...), fmt.Errorf("raft lifecycle matrix: %w", e2eErr)
+	if experimentMode {
+		experimentFile := dag.Directory().WithNewFile("experiment-job.yaml", fmt.Sprintf(experimentJobManifest, e2eImageRef, graceSeconds)).
+			File("experiment-job.yaml")
+		apply := kubectlExec(k3s, kubeconfig, nonce).
+			WithFile("/experiment-job.yaml", experimentFile).
+			WithExec([]string{"kubectl", "apply", "-f", "/experiment-job.yaml"},
+				dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
+		if out, err := combinedOutput(ctx, apply); err != nil {
+			sections = append(sections, pipeline.ReportSection{
+				Title: "D8 experiment",
+				Body:  fmt.Sprintf("apply experiment job FAILED\n\n```text\n%s\n```\n\n%s", out, collectDiagnostics(ctx, kubeconfig, nonce)),
+			})
+			return pipeline.BuildReport(sections...), fmt.Errorf("apply experiment job: %w", err)
+		}
+		wait := kubectlExec(k3s, kubeconfig, nonce).
+			WithExec([]string{"sh", "-c", jobWaitScript("raft-experiment-e2e", 1860)}, dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
+		out, err := combinedOutput(ctx, wait)
+		if err != nil {
+			sections = append(sections, pipeline.ReportSection{
+				Title: "D8 experiment",
+				Body:  "FAILED\n\n```text\n" + out + "\n```\n\n" + collectDiagnostics(ctx, kubeconfig, nonce),
+			})
+			return pipeline.BuildReport(sections...), fmt.Errorf("D8 experiment grace=%ds: %w", graceSeconds, err)
+		}
+		sections = append(sections, pipeline.ReportSection{Title: fmt.Sprintf("D8 experiment (grace=%ds)", graceSeconds), Body: "COMPLETED\n\n```text\n" + out + "\n```"})
 	}
-	sections = append(sections, pipeline.ReportSection{Title: "Lifecycle matrix", Body: "PASSED\n\n```text\n" + e2eOut + "\n```"})
 	sections = append(sections, pipeline.ReportSection{Title: "Approval gates", Body: "- Upgrade/downgrade matrix: NOT RUN (requires explicitly approved previous artifacts)."})
 	sections = append(sections, pipeline.ReportSection{Title: "Result", Body: "- Result: **PASSED**"})
 	return pipeline.BuildReport(sections...), nil
@@ -236,21 +279,6 @@ spec:
             memory: 512Mi
 `
 
-// e2eWaitScript waits for the Job's terminal condition and prints the test
-// output either way; a non-zero exit is the failure verdict.
-const e2eWaitScript = `set -u
-if kubectl wait --for=condition=complete job/raft-lifecycle-e2e --namespace gohookbridge --timeout=26m >/dev/null 2>&1; then
-  echo "e2e job completed"
-  kubectl logs job/raft-lifecycle-e2e --namespace gohookbridge --all-containers --prefix=true
-  exit 0
-fi
-echo "e2e job did not complete"
-kubectl get pods --namespace gohookbridge -o wide || true
-echo "--- e2e logs ---"
-kubectl logs job/raft-lifecycle-e2e --namespace gohookbridge --all-containers --prefix=true || true
-exit 1
-`
-
 func combinedOutput(ctx context.Context, container *dagger.Container) (string, error) {
 	stdout, stdoutErr := container.Stdout(ctx)
 	stderr, stderrErr := container.Stderr(ctx)
@@ -270,4 +298,150 @@ func combinedOutput(ctx context.Context, container *dagger.Container) (string, e
 		return out, fmt.Errorf("exit code %d", code)
 	}
 	return out, nil
+}
+
+// raftRunMode renders the report label for the gate mode.
+func raftRunMode(experiment, only bool) string {
+	switch {
+	case only:
+		return "D8 experiment only"
+	case experiment:
+		return "permanent matrix + D8 experiment"
+	default:
+		return "permanent healthy lifecycle matrix"
+	}
+}
+
+// experimentJobManifest runs only the D8 discriminating harness against the
+// deployed grace value. It reuses the same ServiceAccount/Role as the
+// permanent matrix so experiment-only invocations are self-contained.
+// Verbatim formatting: %s is the e2e image reference and %d the grace seconds.
+const experimentJobManifest = `apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: raft-lifecycle-e2e
+  namespace: gohookbridge
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: raft-lifecycle-e2e
+  namespace: gohookbridge
+rules:
+- apiGroups: ["apps"]
+  resources: ["statefulsets"]
+  verbs: ["get", "list", "update"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "delete"]
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: raft-lifecycle-e2e
+  namespace: gohookbridge
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: raft-lifecycle-e2e
+subjects:
+- kind: ServiceAccount
+  name: raft-lifecycle-e2e
+  namespace: gohookbridge
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: raft-experiment-e2e
+  namespace: gohookbridge
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: raft-experiment-e2e
+    spec:
+      serviceAccountName: raft-lifecycle-e2e
+      restartPolicy: Never
+      containers:
+      - name: e2e
+        image: %s
+        command: ["/e2e", "-test.v", "-test.timeout", "30m", "-test.run", "TestRaftScaleDownExperimentE2E"]
+        env:
+        - name: RAFT_K8S_E2E
+          value: "1"
+        - name: RAFT_K8S_EXPERIMENT
+          value: "1"
+        - name: RAFT_EXPERIMENT_GRACE
+          value: "%d"
+        resources:
+          requests:
+            cpu: 200m
+            memory: 256Mi
+          limits:
+            memory: 512Mi
+`
+
+// jobWaitScript polls the named Job and returns as soon as it completes or
+// fails, instead of waiting out the full timeout on an early failure.
+func jobWaitScript(job string, timeoutSeconds int) string {
+	return fmt.Sprintf(`set -u
+deadline=$(( $(date +%%s) + %d ))
+while [ "$(date +%%s)" -lt "$deadline" ]; do
+  types=$(kubectl get job %s --namespace gohookbridge -o jsonpath='{.status.conditions[*].type}' 2>/dev/null || true)
+  case "$types" in
+    *Complete*)
+      echo "%s completed"
+      kubectl logs job/%s --namespace gohookbridge --all-containers --prefix=true
+      exit 0
+      ;;
+    *Failed*)
+      echo "%s failed"
+      kubectl get pods --namespace gohookbridge -o wide || true
+      kubectl logs job/%s --namespace gohookbridge --all-containers --prefix=true || true
+      exit 1
+      ;;
+  esac
+  sleep 5
+done
+echo "%s timed out"
+kubectl get pods --namespace gohookbridge -o wide || true
+kubectl logs job/%s --namespace gohookbridge --all-containers --prefix=true || true
+exit 1
+`, timeoutSeconds, job, job, job, job, job, job, job)
+}
+
+func readExperimentConfig(ctx context.Context, source *dagger.Directory) (grace int, experiment, only bool, err error) {
+	grace = 60
+	contents, readErr := source.File("tmp/d8-experiment.conf").Contents(ctx)
+	if readErr != nil {
+		return grace, false, false, nil
+	}
+	for _, line := range strings.Split(contents, "\n") {
+		key, value, found := strings.Cut(strings.TrimSpace(line), "=")
+		if !found {
+			continue
+		}
+		switch key {
+		case "grace":
+			parsed, parseErr := strconv.Atoi(value)
+			if parseErr != nil || (parsed != 60 && parsed != 120 && parsed != 180) {
+				return 0, false, false, fmt.Errorf("d8-experiment grace must be 60, 120, or 180, got %q", value)
+			}
+			grace = parsed
+		case "mode":
+			switch value {
+			case "experiment":
+				experiment = true
+			case "experiment-only":
+				experiment, only = true, true
+			default:
+				return 0, false, false, fmt.Errorf("d8-experiment mode must be experiment or experiment-only, got %q", value)
+			}
+		}
+	}
+	return grace, experiment, only, nil
 }
