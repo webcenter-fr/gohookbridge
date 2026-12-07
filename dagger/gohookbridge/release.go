@@ -373,7 +373,11 @@ func (m *Gohookbridge) PublishHelm(
 		// image repository; pin their default tags to the released version.
 		`sed -i "s/    tag: main/    tag: \"${VERSION}\"/" helm/gohookbridge/values.yaml`,
 		"helm lint helm/gohookbridge",
-		"helm template gohookbridge helm/gohookbridge >/dev/null",
+		// The default secretCreateGuard fails closed when the admission API
+		// capability is not advertised, so offline rendering must pass the
+		// same --api-versions flag a supported cluster satisfies through
+		// discovery (mirrors helm_render_test.go).
+		"helm template gohookbridge helm/gohookbridge --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy >/dev/null",
 		"helm package helm/gohookbridge -d /out",
 		`printf '%s' "$REGISTRY_PASSWORD" | helm registry login "${REGISTRY}" -u "$REGISTRY_USERNAME" --password-stdin`,
 		`printf '%s' "$REGISTRY_PASSWORD" | crane auth login "${REGISTRY}" -u "$REGISTRY_USERNAME" --password-stdin`,

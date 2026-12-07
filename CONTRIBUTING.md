@@ -387,9 +387,10 @@ fencing, and single-replica recovery are provided by
   serialization, not a membership guarantee. Ordinary restarts keep the voter
   set; scale-down waits for committed removal and persists a tombstone. There is
   no `LeaveCluster` fallback. Direct multi-ordinal shrink is unsupported under
-  the D8-selected H2 contract (upstream leader-self-removal ordering); use
-  stepwise shrink with ordinal 0 retaining leadership until an upstream fix is
-  consumed.
+  the D8-observed exit-before-commit contract (a removed pod exits before its
+  removal commits — an upstream `go-raft` drain defect that also reproduces on
+  the 2→1 stepwise step with no leader removed); use stepwise shrink with
+  ordinal 0 retaining leadership until an upstream fix is consumed.
 - **Single-replica recovery and generation fencing** (`internal/server/k8s.go`,
   `internal/repository/raft.go`) — when the StatefulSet is
   scaled to 1, the leaderless survivor waits `--raft-leader-wait-timeout`,

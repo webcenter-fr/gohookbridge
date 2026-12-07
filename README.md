@@ -757,13 +757,17 @@ take this path; a genuine quorum loss with `replicas > 1` still requires
 `--raft-recovery-mode`.
 
 Direct multi-ordinal shrink (3→1, 5→1) is currently unsupported: the D8
-experiment at both 60s and 120s grace showed the removed leader exiting before
-the survivor learns the removal (H2, an upstream leader-self-removal ordering
-defect), triggering the documented single-node recovery. Stepwise shrink with
-ordinal 0 retaining leadership is the intended fallback, but the lifecycle gate
-still observed recovery on the 2→1 step; treat multi-ordinal shrink as
-unverified until the upstream fix is consumed. See `docs/raft-operations.md` for
-the measured evidence.
+experiment at both 60s and 120s grace converged only through the documented
+single-node recovery — a removed pod exits before the committed configuration
+drops it, the remaining configuration falls below quorum, and the survivor is
+leaderless until recovery. The harness printed the exit-before-commit
+classification for every run; the same failure occurs on the stepwise 2→1 step
+with ordinal 0 leading (no leader removed), so the upstream `go-raft` drain
+path — not just leader self-removal ordering — must be fixed. Stepwise shrink
+with ordinal 0 retaining leadership is the intended fallback, but the lifecycle
+gate still observed recovery on the 2→1 step; treat multi-ordinal shrink as
+unverified until the upstream fix is consumed. See `docs/raft-operations.md`
+for the measured evidence.
 
 Health endpoints:
 

@@ -46,13 +46,9 @@ func (rs *RaftStore) RaftStatus(ctx context.Context) (domain.RaftStatus, error) 
 	}
 
 	status.LeaderAddress, status.LeaderID = rs.node.LeaderWithID()
-	termRaw, ok := rs.node.Stats()["term"]
-	if !ok || termRaw == "" {
-		return status, fmt.Errorf("read raft term: missing from node stats")
-	}
-	term, err := strconv.ParseUint(termRaw, 10, 64)
+	term, err := parseRaftTerm(rs.node.Stats()["term"])
 	if err != nil {
-		return status, fmt.Errorf("read raft term %q: %w", termRaw, err)
+		return status, err
 	}
 	status.Term = term
 	status.AppliedIndex = rs.node.AppliedIndex()
@@ -97,6 +93,20 @@ func (rs *RaftStore) RaftStatus(ctx context.Context) (domain.RaftStatus, error) 
 	status.Drain.TombstonePresent = rs.TombstonePresent()
 
 	return status, nil
+}
+
+// parseRaftTerm converts the node's raw term stat into a uint64. A missing or
+// malformed stat returns an operational error rather than a silent zero, so the
+// status API reports 503 instead of fabricating a term.
+func parseRaftTerm(raw string) (uint64, error) {
+	if raw == "" {
+		return 0, fmt.Errorf("read raft term: missing from node stats")
+	}
+	term, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("read raft term %q: %w", raw, err)
+	}
+	return term, nil
 }
 
 // Identity returns the node and cluster identity without exposing key

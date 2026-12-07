@@ -391,6 +391,46 @@ func TestRaftPreStopBudgetRendering(t *testing.T) {
 	}
 }
 
+// TestServerStatefulSetSelectorLocked asserts the StatefulSet selector is
+// exactly the pre-existing {name, component} pair. The selector is immutable
+// on upgrade (Kubernetes rejects any change), and the preStop helper's pod
+// list selector depends on the separate template labels, which must include
+// the release instance label added for release-scoped listing.
+func TestServerStatefulSetSelectorLocked(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("the helm binary is not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	assert.NilError(t, err)
+	chartPath := filepath.Join(repoRoot, "helm", "gohookbridge")
+
+	// The selector must be value-independent: check the default and the H4
+	// renders produce byte-identical selectors.
+	renders := [][]string{
+		nil,
+		{"--set", "server.terminationGracePeriodSeconds=180", "--set", "server.raft.preStopWaitTimeoutSeconds=100"},
+	}
+	for _, extra := range renders {
+		objects := renderObjects(t, chartPath, extra...)
+		sts := findObject(t, objects, "StatefulSet", "gohookbridge-gohookbridge-server")
+		spec := asMap(t, sts["spec"])
+
+		selector := asMap(t, spec["selector"])
+		matchLabels := asMap(t, selector["matchLabels"])
+		assert.Equal(t, len(matchLabels), 2, "the selector must stay exactly the pre-existing pair (it is immutable on upgrade)")
+		assert.Equal(t, matchLabels["app.kubernetes.io/name"], "gohookbridge")
+		assert.Equal(t, matchLabels["app.kubernetes.io/component"], "server")
+		assert.Assert(t, selector["matchExpressions"] == nil, "the selector must not grow match expressions")
+
+		templateLabels := asMap(t, asMap(t, asMap(t, spec["template"])["metadata"])["labels"])
+		for key, value := range matchLabels {
+			assert.Equal(t, templateLabels[key], value, "template label %q must keep matching the selector", key)
+		}
+		assert.Equal(t, templateLabels["app.kubernetes.io/instance"], "gohookbridge",
+			"the template must carry the release instance label the preStop helper lists by")
+	}
+}
+
 // TestManualCertMode proves mode=manual keeps the pre-provisioned PEM
 // compatibility path and disables in-band rotation.
 func TestManualCertMode(t *testing.T) {

@@ -181,9 +181,12 @@ helm upgrade --install gohookbridge ./helm/gohookbridge \
   --namespace gohookbridge --create-namespace \
   --values helm/gohookbridge/values-home.yaml
 
-# Verify the rendered peer/route strings before applying
+# Verify the rendered peer/route strings before applying. Offline rendering
+# must advertise the admission API the default secretCreateGuard requires
+# (a real cluster satisfies this through discovery automatically).
 helm template gohookbridge ./helm/gohookbridge \
   --namespace gohookbridge \
+  --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy \
   --values helm/gohookbridge/values-home.yaml \
   | grep -A1 'raft-advertise-addr\|raft-replicas\|raft-tls-ca-secret\|raft-tls-pki-mode\|raft-termination-grace-period\|path: /readyz\|path: /startup'
 ```

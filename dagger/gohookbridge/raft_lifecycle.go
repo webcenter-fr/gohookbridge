@@ -187,7 +187,13 @@ func (m *Gohookbridge) RaftLifecycle(
 		sections = append(sections, pipeline.ReportSection{Title: fmt.Sprintf("D8 experiment (grace=%ds)", graceSeconds), Body: "COMPLETED\n\n```text\n" + out + "\n```"})
 	}
 	sections = append(sections, pipeline.ReportSection{Title: "Approval gates", Body: "- Upgrade/downgrade matrix: NOT RUN (requires explicitly approved previous artifacts)."})
-	sections = append(sections, pipeline.ReportSection{Title: "Result", Body: "- Result: **PASSED**"})
+	resultBody := "- Result: **PASSED** (permanent healthy lifecycle matrix)"
+	if experimentOnly {
+		resultBody = "- Result: **PASSED for the D8 experiment only — the permanent healthy lifecycle matrix was NOT RUN**"
+	} else if experimentMode {
+		resultBody = "- Result: **PASSED** (permanent healthy lifecycle matrix + D8 experiment)"
+	}
+	sections = append(sections, pipeline.ReportSection{Title: "Result", Body: resultBody})
 	return pipeline.BuildReport(sections...), nil
 }
 
