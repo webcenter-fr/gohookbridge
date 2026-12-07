@@ -95,7 +95,7 @@ func TestNewRaftConfigViewSelfPresent(t *testing.T) {
 	assert.Equal(t, absent.Index, uint64(9))
 	assert.Equal(t, absent.Members[1].Suffrage, "Nonvoter")
 
-	unavailable := committedViewFromCache(0, hraft.Configuration{}, false, "no configuration entry", "sts-0")
+	unavailable := configViewFromScanResult(0, hraft.Configuration{}, false, "no configuration entry", "sts-0")
 	assert.Assert(t, unavailable.Available == false)
 	assert.Equal(t, unavailable.Error, "no configuration entry")
 }

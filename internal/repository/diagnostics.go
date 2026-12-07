@@ -163,7 +163,7 @@ func (rs *RaftStore) committedConfigurationView(commitIndex uint64, selfID strin
 	if rs.committedCfgFor == commitIndex {
 		index, cfg, ok, errText := rs.committedCfgIndex, rs.committedCfg, rs.committedCfgOK, rs.committedCfgErr
 		rs.committedCfgMu.Unlock()
-		return committedViewFromCache(index, cfg, ok, errText, selfID)
+		return configViewFromScanResult(index, cfg, ok, errText, selfID)
 	}
 	rs.committedCfgMu.Unlock()
 
@@ -180,10 +180,10 @@ func (rs *RaftStore) committedConfigurationView(commitIndex uint64, selfID strin
 	rs.committedCfgErr = errText
 	rs.committedCfgMu.Unlock()
 
-	return committedViewFromCache(index, cfg, err == nil, errText, selfID)
+	return configViewFromScanResult(index, cfg, err == nil, errText, selfID)
 }
 
-func committedViewFromCache(index uint64, cfg hraft.Configuration, ok bool, errText, selfID string) domain.RaftConfigView {
+func configViewFromScanResult(index uint64, cfg hraft.Configuration, ok bool, errText, selfID string) domain.RaftConfigView {
 	if !ok {
 		return domain.RaftConfigView{Source: "log_store", Error: errText}
 	}
@@ -221,9 +221,6 @@ func scanCommittedConfiguration(logs hraft.LogStore, commitIndex uint64) (uint64
 		}
 		if entry.Type == hraft.LogConfiguration {
 			return idx, hraft.DecodeConfiguration(entry.Data), nil
-		}
-		if idx == 0 {
-			break
 		}
 	}
 	return 0, hraft.Configuration{}, fmt.Errorf("no configuration entry in retained logs up to commit index %d", commitIndex)

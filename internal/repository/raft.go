@@ -696,20 +696,24 @@ func (rs *RaftStore) logDrainState(phase, mode string, drainErr error) {
 	if rs == nil || rs.node == nil {
 		return
 	}
-	status, err := rs.RaftStatus(context.Background())
+	selfID := rs.node.NodeID()
+	cfg, err := rs.node.GetConfiguration()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "RAFT_DRAIN_STATE phase=%s node_id=%s status_error=%q\n", phase, rs.node.NodeID(), err.Error())
+		fmt.Fprintf(os.Stderr, "RAFT_DRAIN_STATE phase=%s node_id=%s status_error=%q\n", phase, selfID, err.Error())
 		return
 	}
+	latest := newRaftConfigView("get_configuration", 0, cfg, selfID)
 	errText := ""
 	if drainErr != nil {
 		errText = drainErr.Error()
 	}
+	committedIndex := rs.node.CommittedIndex()
+	committed := rs.committedConfigurationView(committedIndex, selfID)
 	fmt.Fprintf(os.Stderr,
 		"RAFT_DRAIN_STATE phase=%s node_id=%s mode=%q drain_error=%q is_removed=%v latest_self=%v committed_available=%v committed_self=%v committed_config_index=%d commit_index=%d last_index=%d applied_index=%d tombstone=%v\n",
-		phase, status.NodeID, mode, errText, !status.Latest.SelfPresent, status.Latest.SelfPresent,
-		status.Committed.Available, status.Committed.SelfPresent, status.Committed.Index,
-		status.CommittedIndex, status.LastIndex, status.AppliedIndex, status.Drain.TombstonePresent)
+		phase, selfID, mode, errText, rs.node.IsRemoved(), latest.SelfPresent,
+		committed.Available, committed.SelfPresent, committed.Index,
+		committedIndex, rs.lastIndex(), rs.node.AppliedIndex(), rs.TombstonePresent())
 }
 
 // sameConfiguration compares IDs, addresses, and suffrage.

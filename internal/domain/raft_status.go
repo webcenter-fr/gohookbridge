@@ -6,10 +6,11 @@ import "time"
 // Raft node. It must never contain private keys, PEM/certificate bodies, sealed
 // key material, bootstrap tokens, or Secret contents.
 type RaftStatus struct {
-	NodeID            string
-	ClusterID         string
-	Generation        uint64
-	Ready             bool
+	NodeID     string
+	ClusterID  string
+	Generation uint64
+	Ready      bool
+	// Members mirrors Latest.Members for existing consumers.
 	Members           []RaftMemberStatus
 	LastIndex         uint64
 	Latest            RaftConfigView

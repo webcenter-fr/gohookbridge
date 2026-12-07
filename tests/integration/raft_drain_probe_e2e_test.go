@@ -272,6 +272,7 @@ type drainProbe struct {
 	stop    chan struct{}
 	done    chan struct{}
 	once    sync.Once
+	cancel  context.CancelFunc
 }
 
 func (c *e2eCluster) startDrainProbe(ctx context.Context, pod corev1.Pod) *drainProbe {
@@ -284,9 +285,10 @@ func (c *e2eCluster) startDrainProbe(ctx context.Context, pod corev1.Pod) *drain
 		return nil
 	}
 	probe := &drainProbe{
-		start: make(chan struct{}),
-		stop:  make(chan struct{}),
-		done:  make(chan struct{}),
+		start:  make(chan struct{}),
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+		cancel: cancel,
 	}
 	base := c.baseURL(pod)
 	go func() {
@@ -302,9 +304,6 @@ func (c *e2eCluster) startDrainProbe(ctx context.Context, pod corev1.Pod) *drain
 		deadline := time.Now().Add(e2eProbeTimeout)
 		failures := 0
 		for time.Now().Before(deadline) {
-			if probe.doneEarly() {
-				return
-			}
 			sample := drainSample{At: time.Now().UTC(), Pod: pod.Name, UID: pod.UID}
 			status, err := c.probeStatus(probeCtx, client, base)
 			if err != nil {
@@ -346,15 +345,6 @@ func (c *e2eCluster) startDrainProbe(ctx context.Context, pod corev1.Pod) *drain
 // stuck watch cannot extend the run indefinitely.
 const e2eProbeTimeout = 6 * time.Minute
 
-func (p *drainProbe) doneEarly() bool {
-	select {
-	case <-p.stop:
-		return true
-	default:
-		return false
-	}
-}
-
 func (p *drainProbe) sleepOrStop(d time.Duration) bool {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -387,7 +377,10 @@ func (p *drainProbe) recordError(message string) {
 func (p *drainProbe) startProbe() { close(p.start) }
 
 func (p *drainProbe) stopProbe() {
-	p.once.Do(func() { close(p.stop) })
+	p.once.Do(func() {
+		close(p.stop)
+		p.cancel()
+	})
 	<-p.done
 }
 
