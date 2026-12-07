@@ -379,11 +379,14 @@ fencing, and single-replica recovery are provided by
   (`--raft-tls-ca-cert`/`--raft-tls-cert`/`--raft-tls-key`) remain a
   compatibility mode: SharedCA only, `--raft-tls-keyring-rotation=false`, and
   hot-reloaded PEM files via `transport.FileWatcher`.
-- **Termination** — `preStop` sends `SIGTERM` only. The process performs a
-  bounded `DrainForShutdown` within
-  `--raft-termination-grace-period` minus 10s of HTTP/cleanup reserve. Ordinary
-  restarts keep the voter set; scale-down waits for committed removal and
-  persists a tombstone. There is no `LeaveCluster` fallback.
+- **Termination** — `preStop` sends `SIGTERM` only by default. The process
+  performs a bounded `DrainForShutdown` within
+  `--raft-termination-grace-period` minus 10s of HTTP/cleanup reserve. The
+  optional `--raft-prestop-wait-timeout=100s` (H4, disabled by default) adds a
+  bounded wait for higher-ordinal Pod objects before the signal; it is partial
+  serialization, not a membership guarantee. Ordinary restarts keep the voter
+  set; scale-down waits for committed removal and persists a tombstone. There is
+  no `LeaveCluster` fallback.
 - **Single-replica recovery and generation fencing** (`internal/server/k8s.go`,
   `internal/repository/raft.go`) — when the StatefulSet is
   scaled to 1, the leaderless survivor waits `--raft-leader-wait-timeout`,
@@ -424,6 +427,7 @@ New server flags (all optional; single-node local dev needs none):
 | `--raft-tls-rotation-check-interval` | `30s` | rotation due check, ≤ period |
 | `--raft-tls-reload-poll-interval` | `5s` | manual PEM hot-reload poll |
 | `--raft-termination-grace-period` | `60s` | total grace; ≥15s, reserves 10s cleanup |
+| `--raft-prestop-wait-timeout` | `0s` | bounded preStop wait; only `0s` or `100s` (100s requires 180s grace) |
 
 ### Adding a new CLI flag
 

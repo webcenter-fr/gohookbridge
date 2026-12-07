@@ -732,11 +732,16 @@ reconciles membership as pods scale up/down or restart with a new IP.
 Raft TLS is mandatory for the StatefulSet lifecycle. New Helm installs use a
 managed self-signed CA by default (`server.raft.tls.pkiMode=self-signed`), with
 the CA/keyring/cluster identity stored and sealed in one managed bootstrap
-Secret (`<fullname>-server-raft-keyring`). The server ServiceAccount gets
-`get`/`create`/`update` on that one Secret and `get` on its StatefulSet; there
-is no wildcard Secret access and no `delete` verb. Existing manual-certificate
-installs keep working with `mode=manual`/`pkiMode=shared-ca` and move to the
-managed SharedCA through the documented migration. See
+Secret (`<fullname>-server-raft-keyring`). Kubernetes RBAC cannot name-scope
+`create`, so the server ServiceAccount has namespace-scoped Secret `create`
+plus `get`/`update` restricted to that Secret, and `get` on its StatefulSet;
+there is no wildcard Secret access, `delete`, or `list`. The default-on
+`server.raft.secretCreateGuard` ValidatingAdmissionPolicy and binding restrict
+the create grant to exactly the managed Secret, with all other Secret creates
+by that account denied and audited. Disabling or bypassing the guard reopens
+namespace-wide creation and is not production-supported. Existing
+manual-certificate installs keep working with `mode=manual`/`pkiMode=shared-ca`
+and move to the managed SharedCA through the documented migration. See
 [docs/raft-operations.md](docs/raft-operations.md) for migration, rollback,
 recovery boundaries, and alerts.
 

@@ -595,12 +595,19 @@ change set. It supersedes any conflicting statement above.
   markers are stripped.
 - Multi-node StatefulSets use a **managed in-band CA/keyring** by default
   (`mode=in-band`; new installs are self-signed, existing upgrades migrate
-  through SharedCA). Exactly one named bootstrap Secret
-  (`<fullname>-server-raft-keyring`) is written by the server. Its RBAC grant
-  is the minimum Kubernetes allows: `get`/`update` scoped to that name only,
-  plus a namespace-scoped `create` (Kubernetes RBAC cannot restrict `create`
-  by resource name and the first-boot contract requires the bootstrap node to
-  create the Secret); there is no `delete`, no `list`, and no wildcard.
+  through SharedCA). The managed bootstrap provider must create the Raft Secret
+  on first bootstrap. Kubernetes RBAC cannot name-scope `create`, so the server
+  ServiceAccount has namespace-scoped Secret `create` plus `get`/`update`
+  restricted to `<fullname>-server-raft-keyring`; this is **not** a name-scoped
+  create grant. By default `server.raft.secretCreateGuard.enabled=true`
+  installs a per-release ValidatingAdmissionPolicy and binding. Only that
+  ServiceAccount may create the exact expected Secret in the release namespace,
+  with either upstream's absent labels or the exact chart labels; all other
+  Secret creates by that account are denied and audited. There is no Secret
+  `delete`, `list`, or wildcard verb. Deploying without the guard is not
+  production-supported, and deleting/bypassing it reopens namespace-wide
+  creation. See `docs/raft-operations.md` for the required API/capability check
+  and audit alert.
   The CA private key and keyring are stored in that Secret; keyring private
   material is sealed with the shared at-rest KEK, and diagnostics/logs never
   expose Secret contents, PEM bodies, tokens, or keyring JSON. Manual
@@ -608,6 +615,9 @@ change set. It supersedes any conflicting statement above.
   (`mode=manual`, `pkiMode=shared-ca`, `keyringRotation=false`); its node/CA
   Secrets are read-only. See `docs/raft-operations.md` for migration,
   rollback, and recovery boundaries.
+- **Residual risk.** The server ServiceAccount retains namespace-wide Secret
+  `create`, so deletion, bypass, or explicit disabling of the admission guard
+  reopens arbitrary Secret creation in that namespace.
 - Forwarded headers are honored only from configured `trusted_proxy_cidrs`,
   walking `X-Forwarded-For` right-to-left.
 - All workloads run non-root with `allowPrivilegeEscalation:false`,

@@ -343,9 +343,13 @@ kubectl apply -f ha-server.yaml
 ```
 
 > The raw manifest above enables Raft mTLS, so the pod's ServiceAccount needs
-> `create`/`get` on Secrets in the release namespace (the Helm chart creates
-> this Role/RoleBinding automatically). Without it, ordinal 0 cannot share the
-> internal CA and the cluster will not form.
+> namespace-scoped Secret `create` plus `get`/`update` on the one managed
+> bootstrap Secret (the Helm chart creates this Role/RoleBinding
+> automatically). Kubernetes RBAC cannot name-scope `create`; the Helm chart
+> also installs a default-on ValidatingAdmissionPolicy/binding that limits that
+> grant to the exact managed Secret; a raw manifest deployment must install an
+> equivalent policy or is not production-supported. Without the RBAC, ordinal 0
+> cannot create and share the internal CA and the cluster will not form.
 
 **Port layout for HA deployments:**
 

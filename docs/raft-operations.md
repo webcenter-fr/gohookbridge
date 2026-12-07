@@ -18,8 +18,24 @@ boundaries, and diagnostics.
   name plus a namespace-scoped `create` for the one-time first bootstrap
   (Kubernetes RBAC cannot restrict `create` by resource name, and an
   existing-but-empty Secret is a fatal recovery-source error upstream, so the
-  bootstrap node must create the Secret itself). No rotation callback performs
-  blocking Kubernetes or Raft work.
+  bootstrap node must create the Secret itself). This is **not** a name-scoped
+  create grant: the default-on
+  `server.raft.secretCreateGuard` ValidatingAdmissionPolicy/binding limits that
+  account to the exact expected Secret with absent-or-exact labels; everything
+  else is denied and audited. No rotation callback performs blocking Kubernetes
+  or Raft work.
+- **The admission guard is required.** Rendering with
+  `secretCreateGuard.enabled=true` requires
+  `admissionregistration.k8s.io/v1.ValidatingAdmissionPolicy`; the chart fails
+  closed before rendering workloads when the capability is absent or the
+  deployer cannot install cluster-scoped admission resources. With
+  `serviceAccount.create=false`, the chart renders neither the Role nor the
+  policy: the operator must supply an equivalent Role and a policy matching the
+  external ServiceAccount. `secretCreateGuard.enabled=false` is a
+  non-production opt-out and leaves namespace-wide Secret creation exposed.
+- **Residual risk.** The server ServiceAccount retains namespace-wide Secret
+  `create`; deletion, bypass, or explicit disabling of the admission guard
+  reopens arbitrary Secret creation in that namespace.
 - **One shared KEK.** Every StatefulSet replica, including the initial replica
   1, mounts the same at-rest key file. The chart generates the
   `<fullname>-at-rest` Secret and preserves it across upgrades; an
@@ -28,22 +44,60 @@ boundaries, and diagnostics.
   are rejected by the chart and the server.
 - **Exactly one cluster identity.** Empty or replaced PVCs must rejoin the
   existing cluster/CA; they must never bootstrap a second cluster.
-- **preStop sends `SIGTERM` only.** There is no fixed sleep, `LeaveCluster`, or
-  second membership operation. The process performs a bounded drain.
+- **preStop sends `SIGTERM` only by default.** There is no fixed sleep,
+  `LeaveCluster`, or second membership operation. The process performs a bounded
+  drain. The H4 branch below adds a bounded wait before the signal; it is
+  disabled by default and has not been selected by D8 yet.
+- **Parallel pod management is required.** OrderedReady can deadlock when all
+  three Pod objects are deleted at once (node eviction, VM replacement,
+  namespace restore, or StatefulSet recreation): ordinal 0 keeps a three-voter
+  configuration with absent peers, stays Candidate/not Ready, and the
+  controller never creates ordinal 1. A plain container restart inside an
+  existing Pod object is a different, unaffected case.
 
 ## Termination budget
 
 `server.terminationGracePeriodSeconds` (default 60s) is rendered both as the
 kubelet grace period and as `--raft-termination-grace-period`. The application
 reserves 10 seconds for HTTP/process cleanup and drains Raft within the
-remainder:
+remainder (`drainBudget = grace - preStopWait - 10s`):
 
-- 60s grace → at most 50s drain + 10s cleanup.
+- 60s grace, no wait → at most 50s drain + 10s cleanup (default).
 - 15s minimum grace → 5s drain + 10s cleanup.
+- 120s grace, no wait → 110s drain + 10s cleanup (H1 candidate, not default).
+- 180s grace, 100s wait → 70s drain + 10s cleanup (H4 candidate, not default).
+
+A non-zero preStop wait is accepted only as exactly 100s with exactly 180s of
+grace and must satisfy `preStopWait >= drainBudgetOfHigherOrdinal + 10s`
+(`100 >= 70 + 10`). The highest ordinal performs no polling but keeps the same
+70s drain budget; the wait is never recomputed as zero for it.
 
 An ordinary restart transfers leadership best-effort and keeps the voter set
 unchanged. A scale-down waits for the committed removal and persists a
 `removed.json` tombstone; a retained PVC then rejoins cleanly.
+
+### Healthy shrink versus induced recovery
+
+A healthy scale-down does not restart a surviving Ready Pod and does not trigger
+single-node recovery. Exactly one authorized recovery restart is expected only
+in the explicitly induced quorum-loss test and in the documented
+`spec.replicas == 1` collapse. Any survivor restart or recovery log during a
+scenario that claims a healthy direct shrink is a failure, not an accepted
+outcome. **Pending D8:** the H1/H4/H5 remedy branch and the direct 3→1/5→1
+contract remain unselected until the discriminating experiment runs on the real
+cluster.
+
+### H4 partial serialization (conditional, pending D8)
+
+When `server.raft.preStopWaitTimeoutSeconds=100`, `preStop` runs the
+`server raft-prestop` helper: it lists same-release server Pods, returns
+immediately when it is the highest ordinal, and otherwise waits (1s polling, 2s
+per API request) for every higher-ordinal Pod object to disappear. On API
+failure or timeout it writes `/tmp/gohookbridge-raft-prestop-expired`, signals
+`SIGTERM`, and exits non-zero; the server consumes the marker, logs
+`preStop wait expired; proceeding with partial serialization`, and increments
+`gohookbridge_raft_prestop_wait_expired_total`. This is **partial
+serialization, not a guarantee**, and remains disabled until D8 selects H4.
 
 ## TLS modes
 
@@ -127,8 +181,9 @@ StatefulSet, and no active manual rotation.
 
 Supported normal operations: fresh bootstrap, ordered rolling restart, crash
 recreation, empty follower/ordinal-0 PVC replacement while quorum survives,
-replicas-only scale-up/down (including 5→1), retained-PVC rejoin, and three-phase
-TLS rotation.
+replicas-only stepwise scale-up/down, retained-PVC rejoin, and three-phase TLS
+rotation. Direct multi-ordinal shrink (3→1/5→1) remains **pending D8**; use
+3→2→1 (or 5→4→3→2→1) until the evidence selects a remedy branch.
 
 Not normal lifecycle operations (recovery only, explicit approval required):
 
@@ -150,7 +205,7 @@ the supported rejoin path.
 
 `GET /api/raft/status` (internal listener, `global:read`) returns only:
 identity, generation, readiness, committed members, desired replicas/generation,
-last successful desired read and its error, leader, indexes, keyring metadata
+last successful desired read and its error, leader, term, indexes, keyring metadata
 (phase/term/digest/key IDs/count), install/recovery-read errors, and
 drain/tombstone state. Private keys, CA keys, PEM bodies, keyring JSON, bootstrap
 tokens, and Secret contents are never returned.
@@ -188,7 +243,64 @@ The admin UI page `/admin/raft` refreshes this snapshot every 15 seconds.
   expr: increase(raft_clean_rejoins_total[15m]) > 0
 - alert: RaftClusterIdentityChanged
   expr: increase(gohookbridge_raft_cluster_identity_changes_total[5m]) > 0
+- alert: RaftUnexpectedSurvivorRestart
+  # Container restart count of a Ready server Pod during a scenario that
+  # claims a healthy shrink (requires kube-state-metrics). A recovery restart
+  # must be an explicit, documented exception.
+  expr: increase(kube_pod_container_status_restarts_total{namespace="gohookbridge",container="server"}[15m]) > 0
+- alert: RaftRepeatedRecoveryRestarts
+  expr: increase(kube_pod_container_status_restarts_total{namespace="gohookbridge",container="server"}[1h]) > 2
+- alert: RaftPreStopWaitExpired
+  # H4 partial serialization only; the metric exists but is only exercised
+  # when D8 selects H4 and the wait is enabled.
+  expr: increase(gohookbridge_raft_prestop_wait_expired_total[5m]) > 0
+- alert: RaftMultiOrdinalShrinkUnsupported
+  # H5 contract only. Pending D8: this metric is not emitted until H5 is
+  # selected.
+  expr: increase(gohookbridge_raft_multi_ordinal_shrink_total[5m]) > 0
 ```
+
+### D8 discriminating experiment (not yet run)
+
+The direct 3→1 root cause remains unproven until this harness runs against a
+real cluster at both budget values:
+
+```shell
+# Against an install with server.terminationGracePeriodSeconds=60
+RAFT_K8S_E2E=1 RAFT_K8S_EXPERIMENT=1 RAFT_EXPERIMENT_GRACE=60 \
+  go test -tags e2e -run TestRaftScaleDownExperimentE2E -v ./tests/integration
+
+# After an approved reinstall/upgrade with 120s grace
+RAFT_K8S_E2E=1 RAFT_K8S_EXPERIMENT=1 RAFT_EXPERIMENT_GRACE=120 \
+  go test -tags e2e -run TestRaftScaleDownExperimentE2E -v ./tests/integration
+```
+
+Each invocation performs three measured `kubectl scale` 3→1 repetitions, forces
+highest-ordinal leadership only during setup, records exact old/new member IDs,
+leader, term, committed/applied indexes, desired generation/replicas, drain
+results, pod termination timestamps, current/previous timestamped logs, and
+every log-capture error, then prints an H1–H5 classification. A non-reproducing
+run is inconclusive; no branch is selected from this text.
+
+### Admission guard audit and compliance
+
+Enable Kubernetes API audit for `create` of `secrets` in the release namespace
+and alert whenever the server ServiceAccount attempts a create whose
+`objectRef.name` differs from `<fullname>-server-raft-keyring` (denied attempts
+are the signal; the binding's `Audit` action records them). A preflight and
+periodic compliance check must also prove that both the
+`ValidatingAdmissionPolicy` and its binding still exist; a missing binding
+reopens the residual namespace-wide RBAC grant. Example kubectl checks:
+
+```shell
+kubectl get validatingadmissionpolicy \
+  gohookbridge-gohookbridge-gohookbridge-raft-secret-create
+kubectl get validatingadmissionpolicybinding \
+  gohookbridge-gohookbridge-gohookbridge-raft-secret-create
+```
+
+Alert on an allowed unexpected create, on either object disappearing, and on
+`secretCreateGuard.enabled=false` in the deployed values.
 
 ## Upgrade checklist
 
