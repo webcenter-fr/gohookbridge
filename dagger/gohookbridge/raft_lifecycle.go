@@ -175,7 +175,7 @@ func (m *Gohookbridge) RaftLifecycle(
 			return pipeline.BuildReport(sections...), fmt.Errorf("apply experiment job: %w", err)
 		}
 		wait := kubectlExec(k3s, kubeconfig, nonce).
-			WithExec([]string{"sh", "-c", jobWaitScript("raft-experiment-e2e", 1860)}, dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
+			WithExec([]string{"sh", "-c", jobWaitScript("raft-experiment-e2e", 3300)}, dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
 		out, err := combinedOutput(ctx, wait)
 		if err != nil {
 			sections = append(sections, pipeline.ReportSection{
@@ -237,7 +237,7 @@ rules:
   verbs: ["get", "list", "update"]
 - apiGroups: [""]
   resources: ["pods", "pods/log"]
-  verbs: ["get", "list", "delete", "deletecollection"]
+  verbs: ["get", "list", "watch", "delete", "deletecollection"]
 - apiGroups: [""]
   resources: ["pods/exec"]
   verbs: ["create"]
@@ -342,7 +342,7 @@ rules:
   verbs: ["get", "list", "update"]
 - apiGroups: [""]
   resources: ["pods", "pods/log"]
-  verbs: ["get", "list", "delete", "deletecollection"]
+  verbs: ["get", "list", "watch", "delete", "deletecollection"]
 - apiGroups: [""]
   resources: ["pods/exec"]
   verbs: ["create"]
@@ -381,7 +381,7 @@ spec:
       containers:
       - name: e2e
         image: %s
-        command: ["/e2e", "-test.v", "-test.timeout", "30m", "-test.run", "TestRaftScaleDownExperimentE2E"]
+        command: ["/e2e", "-test.v", "-test.timeout", "45m", "-test.run", "TestRaft(ScaleDown|StepwiseScaleDown)ExperimentE2E"]
         env:
         - name: RAFT_K8S_E2E
           value: "1"
