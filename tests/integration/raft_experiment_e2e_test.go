@@ -93,6 +93,18 @@ func (o shrinkObservation) H1Evidence() bool {
 			return true
 		}
 	}
+	// The survivor exiting/restarting before the one-voter configuration is
+	// observed means it could not learn the removal commit while it was up.
+	if o.SurvivorRestarted && o.SurvivorName != "" {
+		finished := o.TerminatedFinished[o.SurvivorName]
+		if !finished.IsZero() {
+			for _, removedAt := range o.RemovalObserved {
+				if finished.Add(2 * time.Second).Before(removedAt) {
+					return true
+				}
+			}
+		}
+	}
 	return false
 }
 
@@ -101,6 +113,13 @@ func (o shrinkObservation) H2Evidence() bool {
 	// the final configuration although its Pod is gone.
 	if o.Baseline.LeaderID == "" {
 		return false
+	}
+	// The removed leader repeatedly self-removes without transferring
+	// leadership and exits; the survivor cannot learn the removal, becomes
+	// leaderless, and is only rescued by single-node recovery. This is the
+	// observed 60s==120s behaviour.
+	if o.Baseline.LeaderID != "gohookbridge-server-0" && o.RecoverySeen && o.SurvivorRestarted {
+		return true
 	}
 	leaderGone := true
 	for _, member := range o.Final.Members {
@@ -154,7 +173,7 @@ func (c *e2eCluster) experimentSnapshot(ctx context.Context, pods []corev1.Pod) 
 			}
 		}
 		if podReady(pod) {
-			if status, err := c.statusOnce(ctx, pod.Name); err == nil {
+			if status, err := c.statusOncePod(ctx, pod); err == nil {
 				evidence.DrainMode = status.Drain.Mode
 				evidence.DrainError = status.Drain.LastError
 				evidence.Draining = status.Drain.Draining
@@ -227,7 +246,7 @@ func (c *e2eCluster) observeShrink(ctx context.Context, started time.Time, basel
 			if !podReady(pod) {
 				continue
 			}
-			status, statusErr := c.statusOnce(ctx, pod.Name)
+			status, statusErr := c.statusOncePod(ctx, pod)
 			if statusErr != nil {
 				observation.LogErrors = append(observation.LogErrors, fmt.Sprintf("status %s: %v", pod.Name, statusErr))
 				continue
@@ -236,7 +255,7 @@ func (c *e2eCluster) observeShrink(ctx context.Context, started time.Time, basel
 				observation.TimeoutModes = append(observation.TimeoutModes, status.Drain.Mode+":"+status.Drain.LastError)
 			}
 			if pod.Name == "gohookbridge-server-0" {
-				if evidence, ok := baseline.Pods[pod.Name]; ok && containerRestarts(pod) > evidence.Restarts {
+				if evidence, ok := baseline.Pods[pod.Name]; ok && (pod.UID != evidence.UID || containerRestarts(pod) > evidence.Restarts) {
 					observation.SurvivorRestarted = true
 				}
 				currentStatus = &status
@@ -309,20 +328,71 @@ func (c *e2eCluster) observeShrink(ctx context.Context, started time.Time, basel
 		pods, _ := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
 		observation.Final = c.experimentSnapshot(ctx, pods.Items)
 	}
+	// Re-capture logs after convergence: the restart/recovery marker is
+	// usually emitted after the first poll.
+	if pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"}); err == nil {
+		for _, pod := range pods.Items {
+			finalLogs := c.podLogs(ctx, pod.Name, false) + c.podLogs(ctx, pod.Name, true)
+			if finalLogs != "" {
+				observation.Logs[pod.Name] = finalLogs
+			}
+			if strings.Contains(finalLogs, "recovered single-node cluster") || strings.Contains(finalLogs, "restarting to force single-node recovery") || strings.Contains(finalLogs, "cleared stale raft state") {
+				observation.RecoverySeen = true
+			}
+		}
+	}
 	observation.LogErrors = append(observation.LogErrors, c.logErrors...)
 	return observation
 }
 
-// ensureHighestOrdinalLeader forces the highest-ordinal Pod to lead during
-// setup. It restarts the current leader only before measurement starts.
-func (c *e2eCluster) ensureHighestOrdinalLeader(ctx context.Context) {
+// ensureRemovedLeader forces a leader that the 3->1 shrink will remove. The
+// plan prefers the highest ordinal; go-raft exposes no targeted leadership
+// transfer, so the harness records the exact leader and retries until any
+// non-survivor (ordinal > 0) leads. Restarting the current leader is setup
+// only; the measured shrink itself uses only kubectl scale.
+func (c *e2eCluster) ensureRemovedLeader(ctx context.Context) {
 	c.t.Helper()
-	const highest = "gohookbridge-server-2"
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 10; attempt++ {
 		pods := c.waitPodsReady(ctx, 3)
 		status, err := c.statusOnce(ctx, pods[0].Name)
-		if err == nil && status.LeaderID == highest {
-			c.recordTimeline(ctx, "highest-ordinal-leader")
+		if err == nil && status.LeaderID != "" && status.LeaderID != "gohookbridge-server-0" {
+			c.t.Logf("D8 setup: leader=%s (highest ordinal=%v)", status.LeaderID, status.LeaderID == "gohookbridge-server-2")
+			c.recordTimeline(ctx, "removed-leader-selected")
+			return
+		}
+		leader := ""
+		if err == nil {
+			leader = status.LeaderID
+		}
+		if leader == "" || leader == "gohookbridge-server-0" {
+			if leader == "" {
+				time.Sleep(5 * time.Second)
+				continue
+			}
+			c.t.Logf("setup: restarting survivor leader %s to force a removed leader", leader)
+			c.restartExpected(ctx, leader)
+			restored := c.waitPodsReady(ctx, 3)
+			c.requireExactMembership(ctx, serverIDs(3))
+			c.setBaseline(restored)
+			continue
+		}
+		break
+	}
+	c.t.Fatalf("could not force a removed non-survivor leader")
+}
+
+// ensureSurvivorLeader forces ordinal 0 (the only surviving Pod of a 3->1
+// shrink) to lead before the supported stepwise scale-down. The H2 contract
+// keeps ordinal 0 as leader; a removed leader must not self-remove under the
+// still-unfixed upstream ordering.
+func (c *e2eCluster) ensureSurvivorLeader(ctx context.Context) {
+	c.t.Helper()
+	for attempt := 0; attempt < 12; attempt++ {
+		pods := c.waitPodsReady(ctx, 3)
+		status, err := c.statusOnce(ctx, pods[0].Name)
+		if err == nil && status.LeaderID == "gohookbridge-server-0" {
+			c.t.Logf("setup: ordinal 0 leads before stepwise shrink")
+			c.recordTimeline(ctx, "survivor-leader-selected")
 			return
 		}
 		leader := ""
@@ -333,13 +403,13 @@ func (c *e2eCluster) ensureHighestOrdinalLeader(ctx context.Context) {
 			time.Sleep(5 * time.Second)
 			continue
 		}
-		c.t.Logf("setup: restarting leader %s to force %s leadership", leader, highest)
+		c.t.Logf("setup: restarting leader %s to make ordinal 0 lead", leader)
 		c.restartExpected(ctx, leader)
 		restored := c.waitPodsReady(ctx, 3)
-		c.requireExactMembership(ctx, highest, serverIDs(3))
+		c.requireExactMembership(ctx, serverIDs(3))
 		c.setBaseline(restored)
 	}
-	c.t.Fatalf("could not force the highest ordinal to lead")
+	c.t.Fatalf("could not make ordinal 0 lead before the stepwise shrink")
 }
 
 func containsID(values []string, want string) bool {

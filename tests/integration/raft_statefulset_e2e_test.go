@@ -84,6 +84,7 @@ type raftStatus struct {
 func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	cluster, ctx, cancel := newE2ECluster(t)
 	defer cancel()
+	defer cluster.restoreCluster()
 
 	pods := cluster.waitPodsReady(ctx, 3)
 	baseline := cluster.status(ctx, pods[0].Name)
@@ -92,6 +93,11 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	cluster.assertStatefulSetInvariants(t, cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 3))
 	cluster.setBaseline(pods)
 	cluster.recordTimeline(ctx, "baseline")
+
+	// H2 contract: direct multi-ordinal shrink is unsupported until the
+	// upstream leader-self-removal ordering is fixed. Keep ordinal 0 as leader
+	// and shrink stepwise.
+	cluster.ensureSurvivorLeader(ctx)
 
 	// Stepwise scale down keeps quorum at every step.
 	cluster.scale(ctx, 2)
@@ -131,7 +137,7 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	leaderID := cluster.status(ctx, pods[0].Name).LeaderID
 	cluster.restartExpected(ctx, leaderID)
 	pods = cluster.waitPodsReady(ctx, 3)
-	cluster.requireExactMembership(ctx, "gohookbridge-server-0", serverIDs(3))
+	cluster.requireExactMembership(ctx, serverIDs(3))
 	assertSingleClusterID(ctx, t, cluster, pods)
 	cluster.setBaseline(pods)
 
@@ -146,7 +152,7 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	if follower != "" {
 		cluster.restartExpected(ctx, follower)
 		pods = cluster.waitPodsReady(ctx, 3)
-		cluster.requireExactMembership(ctx, "gohookbridge-server-0", serverIDs(3))
+		cluster.requireExactMembership(ctx, serverIDs(3))
 		assertSingleClusterID(ctx, t, cluster, pods)
 		cluster.setBaseline(pods)
 	}
@@ -176,6 +182,7 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 func TestRaftParallelColdStartE2E(t *testing.T) {
 	cluster, ctx, cancel := newE2ECluster(t)
 	defer cancel()
+	defer cluster.restoreCluster()
 
 	pods := cluster.waitPodsReady(ctx, 3)
 	baseline := cluster.status(ctx, pods[0].Name)
@@ -215,6 +222,7 @@ func TestRaftParallelColdStartE2E(t *testing.T) {
 func TestRaftExistingPodContainerRestartE2E(t *testing.T) {
 	cluster, ctx, cancel := newE2ECluster(t)
 	defer cancel()
+	defer cluster.restoreCluster()
 
 	pods := cluster.waitPodsReady(ctx, 3)
 	baseline := cluster.status(ctx, pods[0].Name)
@@ -296,7 +304,7 @@ func TestRaftScaleDownExperimentE2E(t *testing.T) {
 		baselineStatus := cluster.status(ctx, pods[0].Name)
 		requireMemberIDs(t, baselineStatus, serverIDs(3))
 		assertSingleClusterID(ctx, t, cluster, pods)
-		cluster.ensureHighestOrdinalLeader(ctx)
+		cluster.ensureRemovedLeader(ctx)
 		cluster.setBaseline(pods)
 		before := cluster.experimentSnapshot(ctx, pods)
 
@@ -377,6 +385,46 @@ func (c *e2eCluster) assertStatefulSetInvariants(t *testing.T, sts *appsv1.State
 	command := strings.Join(server.Lifecycle.PreStop.Exec.Command, " ")
 	assert.Assert(t, strings.Contains(command, "kill -TERM 1"))
 	assert.Assert(t, !strings.Contains(command, "sleep"))
+}
+
+// restoreCluster leaves the shared fixture at three replicas even when a test
+// fails, so one failure cannot cascade into every later test.
+func (c *e2eCluster) restoreCluster() {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), e2eScaleUpTimeout)
+	defer cancel()
+	name := fmt.Sprintf("%s-server", e2eRelease)
+	sts, err := c.client.AppsV1().StatefulSets(c.namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		c.t.Logf("cleanup: read StatefulSet: %v", err)
+		return
+	}
+	replicas := int32(3)
+	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == replicas {
+		return
+	}
+	sts.Spec.Replicas = &replicas
+	if _, err := c.client.AppsV1().StatefulSets(c.namespace).Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
+		c.t.Logf("cleanup: restore replicas: %v", err)
+		return
+	}
+	deadline := time.Now().Add(e2eScaleUpTimeout)
+	for time.Now().Before(deadline) {
+		pods, listErr := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
+		if listErr == nil && len(pods.Items) == 3 {
+			allReady := true
+			for _, pod := range pods.Items {
+				if !podReady(pod) {
+					allReady = false
+				}
+			}
+			if allReady {
+				return
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+	c.t.Logf("cleanup: cluster did not return to three Ready replicas")
 }
 
 func (c *e2eCluster) waitStatefulSet(ctx context.Context, name string, replicas int32) *appsv1.StatefulSet {
@@ -554,20 +602,21 @@ func (c *e2eCluster) checkSurvivorsExceptNew(pods []corev1.Pod) {
 
 func (c *e2eCluster) restartExpected(ctx context.Context, name string) {
 	c.t.Helper()
+	before, err := c.client.CoreV1().Pods(c.namespace).Get(ctx, name, metav1.GetOptions{})
+	assert.NilError(c.t, err)
 	c.expectedRestarts[name] = true
 	assert.NilError(c.t, c.client.CoreV1().Pods(c.namespace).Delete(ctx, name, metav1.DeleteOptions{}))
-	// A terminating Pod can still report Ready. Wait for the object to be
-	// gone so the next readiness check observes the replacement UID; the
-	// caller then reasserts exact IDs and setBaseline clears the expectation.
+	// StatefulSet recreates a same-named Pod, so there may be no NotFound
+	// window. Wait for the UID to change instead.
 	deadline := time.Now().Add(5 * time.Minute)
 	for time.Now().Before(deadline) {
-		_, err := c.client.CoreV1().Pods(c.namespace).Get(ctx, name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
+		pod, getErr := c.client.CoreV1().Pods(c.namespace).Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(getErr) || (getErr == nil && pod.UID != before.UID) {
 			return
 		}
 		time.Sleep(time.Second)
 	}
-	c.t.Fatalf("Pod %s was not deleted", name)
+	c.t.Fatalf("Pod %s was not replaced", name)
 }
 
 func (c *e2eCluster) assertNoRecovery(ctx context.Context, scenario string) {
@@ -642,9 +691,9 @@ func (c *e2eCluster) checkPodDrift(ctx context.Context) {
 	}
 }
 
-func (c *e2eCluster) requireExactMembership(ctx context.Context, name string, exactIDs []string) {
+func (c *e2eCluster) requireExactMembership(ctx context.Context, exactIDs []string) {
 	c.t.Helper()
-	status := c.waitForMemberIDs(ctx, name, exactIDs)
+	status := c.waitForMemberIDs(ctx, "gohookbridge-server-0", exactIDs)
 	requireMemberIDs(c.t, status, exactIDs)
 }
 
@@ -746,9 +795,17 @@ func (c *e2eCluster) login(ctx context.Context, base string) (*http.Client, erro
 // callers retry transport errors deliberately, and an unexpected Pod restart is
 // caught by checkSurvivors.
 func (c *e2eCluster) statusOnce(ctx context.Context, name string) (raftStatus, error) {
+	pod, err := c.client.CoreV1().Pods(c.namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return raftStatus{}, err
+	}
+	return c.statusOncePod(ctx, *pod)
+}
+
+func (c *e2eCluster) statusOncePod(ctx context.Context, pod corev1.Pod) (raftStatus, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	base := c.baseURLFor(reqCtx, name)
+	base := c.baseURL(pod)
 	client, err := c.login(reqCtx, base)
 	if err != nil {
 		return raftStatus{}, err
@@ -863,7 +920,7 @@ func (c *e2eCluster) recordTimeline(ctx context.Context, label string) {
 		line := fmt.Sprintf("timeline %s ts=%s pod=%s uid=%s ready=%v restarts=%d deleting=%s terminated=%s",
 			label, ts, pod.Name, pod.UID, podReady(pod), containerRestarts(pod), deleting, termination)
 		if podReady(pod) {
-			if status, err := c.statusOnce(ctx, pod.Name); err == nil {
+			if status, err := c.statusOncePod(ctx, pod); err == nil {
 				line += fmt.Sprintf(" members=%v leader=%s term=%d applied=%d committed=%d desired=%d/%d drain=%s/%v",
 					memberIDs(status), status.LeaderID, status.Term, status.AppliedIndex, status.CommittedIndex,
 					status.DesiredReplicas, status.DesiredGeneration, status.Drain.Mode, status.Drain.Draining)
