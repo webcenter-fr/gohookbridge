@@ -86,7 +86,7 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	defer cancel()
 	defer cluster.restoreCluster()
 
-	pods := cluster.waitPodsReady(ctx, 3)
+	pods := cluster.stablePods(ctx)
 	baseline := cluster.status(ctx, pods[0].Name)
 	assertSingleClusterID(ctx, t, cluster, pods)
 	requireMemberIDs(t, baseline, serverIDs(3))
@@ -184,10 +184,11 @@ func TestRaftParallelColdStartE2E(t *testing.T) {
 	defer cancel()
 	defer cluster.restoreCluster()
 
-	pods := cluster.waitPodsReady(ctx, 3)
+	pods := cluster.stablePods(ctx)
 	baseline := cluster.status(ctx, pods[0].Name)
 	requireMemberIDs(t, baseline, serverIDs(3))
 	assertSingleClusterID(ctx, t, cluster, pods)
+	cluster.setBaseline(pods)
 	oldUIDs := podUIDs(pods)
 	pvcs, err := cluster.client.CoreV1().PersistentVolumeClaims(e2eNamespace).List(ctx, metav1.ListOptions{})
 	assert.NilError(t, err)
@@ -224,7 +225,7 @@ func TestRaftExistingPodContainerRestartE2E(t *testing.T) {
 	defer cancel()
 	defer cluster.restoreCluster()
 
-	pods := cluster.waitPodsReady(ctx, 3)
+	pods := cluster.stablePods(ctx)
 	baseline := cluster.status(ctx, pods[0].Name)
 	requireMemberIDs(t, baseline, serverIDs(3))
 	assertSingleClusterID(ctx, t, cluster, pods)
@@ -244,7 +245,10 @@ func TestRaftExistingPodContainerRestartE2E(t *testing.T) {
 	oldUID := cluster.baselineUIDs[target]
 	oldRestarts := cluster.baselineRestarts[target]
 
-	// Terminating PID 1 makes kubelet restart the container in place.
+	// Terminating PID 1 makes kubelet restart the container in place. Mark it
+	// as expected so checkPodDrift does not treat the intended restart as
+	// churn; setBaseline clears the expectation after verification.
+	cluster.expectedRestarts[target] = true
 	cluster.execInContainer(ctx, target, "sh", "-c", "kill -TERM 1")
 	deadline := time.Now().Add(5 * time.Minute)
 	for time.Now().Before(deadline) {
@@ -385,6 +389,39 @@ func (c *e2eCluster) assertStatefulSetInvariants(t *testing.T, sts *appsv1.State
 	command := strings.Join(server.Lifecycle.PreStop.Exec.Command, " ")
 	assert.Assert(t, strings.Contains(command, "kill -TERM 1"))
 	assert.Assert(t, !strings.Contains(command, "sleep"))
+}
+
+// stablePods waits for exactly three Ready voters whose UIDs and restart
+// counts stop changing for a short window. It isolates each test from a
+// preceding failure's recovery churn.
+func (c *e2eCluster) stablePods(ctx context.Context) []corev1.Pod {
+	c.t.Helper()
+	for attempt := 0; attempt < 20; attempt++ {
+		pods := c.waitPodsReady(ctx, 3)
+		status, err := c.statusOnce(ctx, pods[0].Name)
+		if err != nil || !equalStringSets(memberIDs(status), serverIDs(3)) {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		c.setBaseline(pods)
+		time.Sleep(3 * time.Second)
+		after, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
+		if err != nil || len(after.Items) != 3 {
+			continue
+		}
+		stable := true
+		for _, pod := range after.Items {
+			uid, known := c.baselineUIDs[pod.Name]
+			if !known || uid != pod.UID || containerRestarts(pod) != c.baselineRestarts[pod.Name] {
+				stable = false
+			}
+		}
+		if stable {
+			return c.waitPodsReady(ctx, 3)
+		}
+	}
+	c.t.Fatal("cluster did not stabilize at three voters")
+	return nil
 }
 
 // restoreCluster leaves the shared fixture at three replicas even when a test

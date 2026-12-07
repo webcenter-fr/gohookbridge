@@ -231,10 +231,13 @@ rules:
   verbs: ["get", "list", "update"]
 - apiGroups: [""]
   resources: ["pods", "pods/log"]
-  verbs: ["get", "list", "delete"]
+  verbs: ["get", "list", "delete", "deletecollection"]
 - apiGroups: [""]
   resources: ["pods/exec"]
   verbs: ["create"]
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -333,10 +336,13 @@ rules:
   verbs: ["get", "list", "update"]
 - apiGroups: [""]
   resources: ["pods", "pods/log"]
-  verbs: ["get", "list", "delete"]
+  verbs: ["get", "list", "delete", "deletecollection"]
 - apiGroups: [""]
   resources: ["pods/exec"]
   verbs: ["create"]
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
