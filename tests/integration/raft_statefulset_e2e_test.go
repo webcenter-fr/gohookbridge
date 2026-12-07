@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -94,9 +95,9 @@ type raftStatus struct {
 }
 
 // TestRaftStatefulSetLifecycleE2E exercises a healthy lifecycle on the real
-// chart deployment. Shrinking is stepwise because no D4 remedy branch is
-// selected: direct multi-ordinal shrink is measured only by the experiment
-// harness, never silently accepted here.
+// chart deployment. Direct 3->1 (with a removed leader) is the primary
+// scale-down assertion; stepwise 3->2->1 remains an additional case. Both
+// require drain-marker evidence from every removed Pod.
 func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	cluster, ctx, cancel := newE2ECluster(t)
 	defer cancel()
@@ -110,28 +111,64 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	cluster.setBaseline(pods)
 	cluster.recordTimeline(ctx, "baseline")
 
-	// H2 contract: direct multi-ordinal shrink is unsupported until the
-	// upstream leader-self-removal ordering is fixed. Keep ordinal 0 as leader
-	// and shrink stepwise.
-	cluster.ensureSurvivorLeader(ctx)
+	// A replicated write must survive both shrink paths.
+	channelID := fmt.Sprintf("lifecycle-%d", time.Now().Unix())
+	cluster.createChannel(ctx, pods[0].Name, channelID)
+	for _, pod := range pods {
+		cluster.requireChannel(ctx, pod.Name, channelID)
+	}
 
-	// Stepwise scale down keeps quorum at every step.
-	cluster.scale(ctx, 2)
+	// Primary case: direct 3->1 with a removed leader. Every removed Pod must
+	// log the drain enter/exit markers, the survivor must keep its UID and the
+	// cluster identity, and the retained write must still be served.
+	cluster.ensureRemovedLeader(ctx)
+	cluster.setBaseline(cluster.waitPodsReady(ctx, 3))
+	cluster.recordTimeline(ctx, "direct-shrink-leader-selected")
+	cluster.scaleWithDrainEvidence(ctx, 1)
+	one := cluster.waitPodsReady(ctx, 1)[0]
+	cluster.checkSurvivors(ctx, []string{"gohookbridge-server-0"})
+	status := cluster.waitForMemberIDs(ctx, "gohookbridge-server-0", []string{"gohookbridge-server-0"})
+	assert.Equal(t, status.ClusterID, baseline.ClusterID, "direct scale-down must preserve the cluster identity")
+	cluster.assertNoRecovery(ctx, "healthy direct scale-down to 1")
+	cluster.requireChannel(ctx, one.Name, channelID)
+	cluster.setBaseline([]corev1.Pod{one})
+	cluster.recordTimeline(ctx, "direct-scaled-to-1")
+
+	// Restore three voters before measuring the stepwise path.
+	cluster.scale(ctx, 3)
+	cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 3)
+	pods = cluster.waitPodsReady(ctx, 3)
+	cluster.checkSurvivorsExceptNew(pods)
+	status = cluster.waitForMemberIDs(ctx, pods[0].Name, serverIDs(3))
+	assert.Equal(t, status.ClusterID, baseline.ClusterID, "scale-up must preserve the cluster identity")
+	assertSingleClusterID(ctx, t, cluster, pods)
+	for _, pod := range pods {
+		cluster.waitForChannel(ctx, pod.Name, channelID)
+	}
+	cluster.setBaseline(pods)
+	cluster.recordTimeline(ctx, "restored-to-3-after-direct")
+
+	// Additional case: stepwise 3->2->1 keeps quorum at every step.
+	cluster.ensureSurvivorLeader(ctx)
+	cluster.setBaseline(cluster.waitPodsReady(ctx, 3))
+	cluster.recordTimeline(ctx, "stepwise-shrink-leader-selected")
+	cluster.scaleWithDrainEvidence(ctx, 2)
 	cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 2)
 	cluster.waitPodsReady(ctx, 2)
 	cluster.checkSurvivors(ctx, []string{"gohookbridge-server-0", "gohookbridge-server-1"})
-	status := cluster.waitForMemberIDs(ctx, "gohookbridge-server-0", []string{"gohookbridge-server-0", "gohookbridge-server-1"})
+	status = cluster.waitForMemberIDs(ctx, "gohookbridge-server-0", []string{"gohookbridge-server-0", "gohookbridge-server-1"})
 	assert.Equal(t, status.ClusterID, baseline.ClusterID, "scale-down must preserve the cluster identity")
 	cluster.setBaseline(cluster.waitPodsReady(ctx, 2))
 	cluster.recordTimeline(ctx, "scaled-to-2")
 
-	cluster.scale(ctx, 1)
+	cluster.scaleWithDrainEvidence(ctx, 1)
 	cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 1)
-	one := cluster.waitPodsReady(ctx, 1)[0]
+	one = cluster.waitPodsReady(ctx, 1)[0]
 	cluster.checkSurvivors(ctx, []string{"gohookbridge-server-0"})
 	status = cluster.waitForMemberIDs(ctx, "gohookbridge-server-0", []string{"gohookbridge-server-0"})
 	assert.Equal(t, status.ClusterID, baseline.ClusterID, "scale-down must preserve the cluster identity")
 	cluster.assertNoRecovery(ctx, "healthy stepwise scale-down to 1")
+	cluster.requireChannel(ctx, one.Name, channelID)
 	cluster.setBaseline([]corev1.Pod{one})
 	cluster.recordTimeline(ctx, "scaled-to-1")
 
@@ -784,6 +821,103 @@ func (c *e2eCluster) scale(ctx context.Context, replicas int32) {
 	assert.NilError(c.t, err)
 }
 
+// scaleWithDrainEvidence follows every current Pod's logs across a scale, then
+// requires each removed ordinal to have logged the Raft drain entry and exit
+// markers before the container ended. This turns a termination race into a
+// direct assertion instead of a downstream recovery restart.
+func (c *e2eCluster) scaleWithDrainEvidence(ctx context.Context, replicas int32) {
+	c.t.Helper()
+	pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
+	assert.NilError(c.t, err)
+	streams := make(map[string]*podLogStream, len(pods.Items))
+	removed := make(map[string]bool, len(pods.Items))
+	for _, pod := range pods.Items {
+		streams[pod.Name] = c.startPodLogStream(ctx, pod.Name)
+		if podOrdinal(pod.Name) >= int(replicas) {
+			removed[pod.Name] = true
+		}
+	}
+
+	c.scale(ctx, replicas)
+	scaleStart := time.Now().UTC()
+	c.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), replicas)
+	c.waitPodsReady(ctx, int(replicas))
+
+	// The followed stream may still be flushing the last container lines when
+	// the StatefulSet reports convergence.
+	deadline := time.Now().Add(30 * time.Second)
+	for name := range removed {
+		for time.Now().Before(deadline) {
+			text := logLinesAfter(streams[name].text(), scaleStart)
+			if strings.Contains(text, "RAFT_DRAIN_STATE phase=enter") && strings.Contains(text, "RAFT_DRAIN_STATE phase=exit") {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	for _, stream := range streams {
+		stream.stopStream()
+	}
+
+	var failures []string
+	for name := range removed {
+		text := logLinesAfter(streams[name].text(), scaleStart)
+		for _, marker := range []string{
+			"RAFT_DRAIN_STATE phase=enter",
+			"RAFT_DRAIN_STATE phase=exit",
+			"raft drain completed",
+		} {
+			if !strings.Contains(text, marker) {
+				failures = append(failures, fmt.Sprintf("removed Pod %s must log %q before termination", name, marker))
+			}
+		}
+	}
+	if len(failures) > 0 {
+		names := make([]string, 0, len(streams))
+		for name := range streams {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		var streamsText strings.Builder
+		for _, name := range names {
+			fmt.Fprintf(&streamsText, "\n===== %s (stream errors: %s) =====\n%s",
+				name, strings.Join(streams[name].errors(), "; "), logTail(streams[name].text(), 400))
+		}
+		c.t.Fatalf("%s\n\nall captured streams:%s", strings.Join(failures, "\n"), streamsText.String())
+	}
+}
+
+// logLinesAfter keeps only timestamped lines at or after start, so a stream's
+// historical tail (e.g. a previous lifecycle run in the same container) cannot
+// satisfy this scale's drain assertion.
+func logLinesAfter(text string, start time.Time) string {
+	var out strings.Builder
+	for _, line := range strings.Split(text, "\n") {
+		if line == "" {
+			continue
+		}
+		stamp := line
+		if i := strings.IndexByte(line, ' '); i >= 0 {
+			stamp = line[:i]
+		}
+		ts, err := time.Parse(time.RFC3339Nano, stamp)
+		if err != nil || ts.Before(start) {
+			continue
+		}
+		out.WriteString(line)
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
+func podOrdinal(name string) int {
+	n, err := strconv.Atoi(strings.TrimPrefix(name, e2eRelease+"-server-"))
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
 func (c *e2eCluster) baseURL(pod corev1.Pod) string {
 	c.t.Helper()
 	return "https://" + net.JoinHostPort(pod.Status.PodIP, "3333")
@@ -1022,6 +1156,48 @@ func (c *e2eCluster) requireChannel(ctx context.Context, podName, channelID stri
 	assert.NilError(c.t, err)
 	defer resp.Body.Close()
 	assert.Equal(c.t, resp.StatusCode, http.StatusOK, "%s must serve the replicated channel", podName)
+}
+
+// waitForChannel polls until a Pod serves a replicated channel. It is used for
+// newly recreated ordinals after a scale-up, where Raft application can trail
+// readiness.
+func (c *e2eCluster) waitForChannel(ctx context.Context, podName, channelID string) {
+	c.t.Helper()
+	deadline := time.Now().Add(e2eMemberTimeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		lastErr = c.channelServed(ctx, c.baseURLFor(ctx, podName), channelID)
+		if lastErr == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			c.t.Fatalf("context cancelled waiting for %s to serve channel %s: %v (last error: %v)", podName, channelID, ctx.Err(), lastErr)
+		case <-time.After(2 * time.Second):
+		}
+	}
+	c.dumpLogs(ctx)
+	c.t.Fatalf("%s never served replicated channel %s: %v", podName, channelID, lastErr)
+}
+
+func (c *e2eCluster) channelServed(ctx context.Context, base, channelID string) error {
+	client, err := c.login(ctx, base)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/channels/"+channelID, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func int64Ptr(v int64) *int64 { return &v }
