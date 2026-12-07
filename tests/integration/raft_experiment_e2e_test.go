@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -92,6 +93,10 @@ func (o shrinkObservation) H1Evidence() bool {
 		if !ok {
 			continue
 		}
+		// Ignore a historical LastTerminationState from before this shrink.
+		if !finished.After(o.Started) {
+			continue
+		}
 		// Exit precedes the observed removal commit beyond polling tolerance.
 		if finished.Add(2 * time.Second).Before(removedAt) {
 			return true
@@ -101,7 +106,7 @@ func (o shrinkObservation) H1Evidence() bool {
 	// observed means it could not learn the removal commit while it was up.
 	if o.SurvivorRestarted && o.SurvivorName != "" {
 		finished := o.TerminatedFinished[o.SurvivorName]
-		if !finished.IsZero() {
+		if !finished.IsZero() && finished.After(o.Started) {
 			for _, removedAt := range o.RemovalObserved {
 				if finished.Add(2 * time.Second).Before(removedAt) {
 					return true
@@ -134,7 +139,7 @@ func (o shrinkObservation) H2Evidence() bool {
 	if leaderGone {
 		return false
 	}
-	if _, terminated := o.TerminatedFinished[o.Baseline.LeaderID]; terminated {
+	if finished, terminated := o.TerminatedFinished[o.Baseline.LeaderID]; terminated && finished.After(o.Started) {
 		return true
 	}
 	return strings.Contains(strings.Join(o.LogErrors, "\n"), "remove self while leader failed") ||
@@ -423,4 +428,30 @@ func containsID(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// TestClassifyExperimentIgnoresHistoricalTermination proves a
+// LastTerminationState from a previous restart cannot be read as the current
+// shrink's exit, which would falsely report H1/H2 for a clean step.
+func TestClassifyExperimentIgnoresHistoricalTermination(t *testing.T) {
+	started := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
+	observation := shrinkObservation{
+		Started:      started,
+		Success:      true,
+		SurvivorName: "gohookbridge-server-0",
+		Baseline:     experimentSnapshot{LeaderID: "gohookbridge-server-0"},
+		Final:        experimentSnapshot{Members: []string{"gohookbridge-server-0"}},
+		TerminatedFinished: map[string]time.Time{
+			"gohookbridge-server-0": started.Add(-time.Hour),
+		},
+		SurvivorRestarted: true,
+		RecoverySeen:      true,
+		RemovalObserved:   map[string]time.Time{},
+	}
+	if observation.H1Evidence() {
+		t.Fatal("a termination before the shrink must not count as H1 evidence")
+	}
+	if observation.H2Evidence() {
+		t.Fatal("a termination before the shrink must not count as H2 evidence")
+	}
 }
