@@ -53,16 +53,32 @@ type e2eCluster struct {
 	logErrors        []string
 }
 
+type raftConfigStatus struct {
+	Available   bool   `json:"available"`
+	Source      string `json:"source"`
+	Index       uint64 `json:"index"`
+	SelfPresent bool   `json:"self_present"`
+	Error       string `json:"error"`
+	Members     []struct {
+		ID       string `json:"id"`
+		Address  string `json:"address"`
+		Suffrage string `json:"suffrage"`
+	} `json:"members"`
+}
+
 type raftStatus struct {
-	NodeID            string `json:"node_id"`
-	ClusterID         string `json:"cluster_id"`
-	Ready             bool   `json:"ready"`
-	DesiredReplicas   int    `json:"desired_replicas"`
-	DesiredGeneration int64  `json:"desired_generation"`
-	LeaderID          string `json:"leader_id"`
-	Term              uint64 `json:"term"`
-	AppliedIndex      uint64 `json:"applied_index"`
-	CommittedIndex    uint64 `json:"committed_index"`
+	NodeID            string           `json:"node_id"`
+	ClusterID         string           `json:"cluster_id"`
+	Ready             bool             `json:"ready"`
+	DesiredReplicas   int              `json:"desired_replicas"`
+	DesiredGeneration int64            `json:"desired_generation"`
+	LeaderID          string           `json:"leader_id"`
+	Term              uint64           `json:"term"`
+	AppliedIndex      uint64           `json:"applied_index"`
+	CommittedIndex    uint64           `json:"committed_index"`
+	LastIndex         uint64           `json:"last_index"`
+	LatestConfig      raftConfigStatus `json:"latest_config"`
+	CommittedConfig   raftConfigStatus `json:"committed_config"`
 	Members           []struct {
 		ID       string `json:"id"`
 		Address  string `json:"address"`
@@ -284,18 +300,8 @@ func TestRaftExistingPodContainerRestartE2E(t *testing.T) {
 // timestamped evidence, and prints an H1-H5 classification. It never selects a
 // remedy branch itself.
 func TestRaftScaleDownExperimentE2E(t *testing.T) {
-	if os.Getenv("RAFT_K8S_E2E") != "1" {
-		t.Skip("RAFT_K8S_E2E=1 is required")
-	}
-	if os.Getenv("RAFT_K8S_EXPERIMENT") != "1" {
-		t.Skip("RAFT_K8S_EXPERIMENT=1 is required to run the D8 experiment")
-	}
-	grace := 60
-	if raw := os.Getenv("RAFT_EXPERIMENT_GRACE"); raw != "" {
-		if _, err := fmt.Sscanf(raw, "%d", &grace); err != nil || (grace != 60 && grace != 120) {
-			t.Fatalf("RAFT_EXPERIMENT_GRACE must be 60 or 120, got %q", raw)
-		}
-	}
+	requireExperimentEnv(t)
+	grace := experimentGrace(t)
 
 	cluster, ctx, cancel := newE2ECluster(t)
 	defer cancel()
@@ -312,12 +318,19 @@ func TestRaftScaleDownExperimentE2E(t *testing.T) {
 		cluster.setBaseline(pods)
 		before := cluster.experimentSnapshot(ctx, pods)
 
+		probes := cluster.beginProbes(ctx, pods)
 		start := time.Now()
 		cluster.scale(ctx, 1)
+		cluster.releaseProbes(probes)
 		observation := cluster.observeShrink(ctx, start, before)
+		evidence := cluster.finishProbes(probes)
+		observation.Evidence = &evidence
 		elapsed := time.Since(start)
 		outcome := classifyExperiment(observation, elapsed, time.Duration(grace)*time.Second)
-		t.Logf("D8 EXPERIMENT grace=%ds rep=%d elapsed=%s outcome=%s observation=%+v", grace, rep, elapsed, outcome, observation)
+		logged := observation
+		logged.Evidence = nil
+		t.Logf("D8 EXPERIMENT grace=%ds rep=%d elapsed=%s outcome=%s observation=%+v", grace, rep, elapsed, outcome, logged)
+		cluster.logProbeEvidence(t, fmt.Sprintf("direct-3to1-grace-%d-rep-%d", grace, rep), evidence)
 
 		// Restore the baseline for the next repetition without hiding
 		// evidence from this one. Reset the drift baseline so an observed

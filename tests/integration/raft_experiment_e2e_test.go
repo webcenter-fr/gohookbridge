@@ -75,6 +75,10 @@ type shrinkObservation struct {
 	TimeoutModes      []string
 	Logs              map[string]string
 	LogErrors         []string
+
+	// Evidence is the attributed 100ms drain-probe record: per-pod status
+	// samples, pod-object records and pre-opened log streams.
+	Evidence *probeEvidence
 }
 
 func (o shrinkObservation) H1Evidence() bool {
