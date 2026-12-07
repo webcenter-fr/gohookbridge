@@ -137,9 +137,12 @@ Consequences:
   reachable while the process exits first, and must be re-tested after the
   signal handling is corrected.
 - **Direct multi-ordinal shrink is unsupported** (3→1, 5→1). Do not claim it.
-- **Stepwise shrink is timing-dependent**: it passed 3/3 in this run, but the
-  same process-exit race loses if the follower has not acknowledged the removal
-  entry before termination. It is not yet a supported claim.
+- **Stepwise shrink is timing-dependent**: it passed 3/3 in the 120s experiment,
+  but the canonical gate run immediately afterwards lost the same race on the
+  2→1 step (survivor leaderless for 60s, restart, `unexpected container restart
+  ... during a no-churn phase`). If the follower has not acknowledged the
+  removal entry before termination, the removal cannot commit. It is not yet a
+  supported claim.
 - The canonical lifecycle gate keeps ordinal 0 as leader before the stepwise
   sequence and fails on any survivor restart or recovery marker. It stays red;
   that failure remains the evidence, not a test defect.

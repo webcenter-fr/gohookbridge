@@ -250,6 +250,15 @@ process-exit race: if the controller terminates the follower before it has
 acknowledged the removal entry, the removal cannot commit. Direct 3→1 cannot win
 that race for its second removal.
 
+The canonical lifecycle gate (grace 60, no experiment) ran immediately after and
+lost that race: 3→2 converged at 14:36:23.37, the 2→1 step left the survivor
+leaderless for 60s, it restarted at 14:37:34, and the test failed with
+`unexpected container restart for gohookbridge-server-0 during a no-churn
+phase` (`tests/integration/raft_statefulset_e2e_test.go:132`). The cold-start
+and existing-Pod container-restart tests in the same job passed. So the same
+stepwise sequence can pass three times and fail the next, which is exactly the
+signature of a termination race rather than a deterministic `IsRemoved` bug.
+
 > The experiment's printed `H2-leader-self-removal` label for the stepwise rows
 > is a harness artifact: `H2Evidence` treated the survivor's historical
 > `lastState.terminated.finishedAt` (from an earlier direct-shrink recovery) as
