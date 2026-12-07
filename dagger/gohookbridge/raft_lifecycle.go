@@ -189,6 +189,9 @@ rules:
 - apiGroups: [""]
   resources: ["pods", "pods/log"]
   verbs: ["get", "list", "delete"]
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -221,7 +224,7 @@ spec:
       containers:
       - name: e2e
         image: %s
-        command: ["/e2e", "-test.v", "-test.timeout", "18m", "-test.run", "TestRaftStatefulSetLifecycleE2E"]
+        command: ["/e2e", "-test.v", "-test.timeout", "25m", "-test.run", "TestRaft(StatefulSetLifecycle|ParallelColdStart|ExistingPodContainerRestart)E2E"]
         env:
         - name: RAFT_K8S_E2E
           value: "1"
@@ -236,7 +239,7 @@ spec:
 // e2eWaitScript waits for the Job's terminal condition and prints the test
 // output either way; a non-zero exit is the failure verdict.
 const e2eWaitScript = `set -u
-if kubectl wait --for=condition=complete job/raft-lifecycle-e2e --namespace gohookbridge --timeout=18m >/dev/null 2>&1; then
+if kubectl wait --for=condition=complete job/raft-lifecycle-e2e --namespace gohookbridge --timeout=26m >/dev/null 2>&1; then
   echo "e2e job completed"
   kubectl logs job/raft-lifecycle-e2e --namespace gohookbridge --all-containers --prefix=true
   exit 0

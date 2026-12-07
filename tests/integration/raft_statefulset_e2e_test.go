@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"os"
+	"os/exec"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +22,9 @@ import (
 	"gotest.tools/v3/assert"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -31,31 +35,293 @@ const (
 	e2eRelease       = "gohookbridge"
 	e2eAdminUser     = "admin"
 	e2eAdminPassword = "DaggerRaftLifecycle!2026"
+
+	e2eMemberTimeout  = 3 * time.Minute
+	e2eShrinkTimeout  = 8 * time.Minute
+	e2eScaleUpTimeout = 10 * time.Minute
 )
 
 type e2eCluster struct {
-	t         *testing.T
-	client    kubernetes.Interface
-	namespace string
+	t          *testing.T
+	client     kubernetes.Interface
+	restConfig *rest.Config
+	namespace  string
+
+	baselineUIDs     map[string]types.UID
+	baselineRestarts map[string]int32
+	expectedRestarts map[string]bool
+	logErrors        []string
 }
 
 type raftStatus struct {
-	NodeID          string `json:"node_id"`
-	ClusterID       string `json:"cluster_id"`
-	Ready           bool   `json:"ready"`
-	DesiredReplicas int    `json:"desired_replicas"`
-	LeaderID        string `json:"leader_id"`
-	Members         []struct {
+	NodeID            string `json:"node_id"`
+	ClusterID         string `json:"cluster_id"`
+	Ready             bool   `json:"ready"`
+	DesiredReplicas   int    `json:"desired_replicas"`
+	DesiredGeneration int64  `json:"desired_generation"`
+	LeaderID          string `json:"leader_id"`
+	Term              uint64 `json:"term"`
+	AppliedIndex      uint64 `json:"applied_index"`
+	CommittedIndex    uint64 `json:"committed_index"`
+	Members           []struct {
 		ID       string `json:"id"`
 		Address  string `json:"address"`
 		Suffrage string `json:"suffrage"`
 	} `json:"members"`
+	Drain struct {
+		Draining         bool   `json:"draining"`
+		Mode             string `json:"mode"`
+		LastError        string `json:"last_error"`
+		Removed          bool   `json:"removed"`
+		TombstonePresent bool   `json:"tombstone_present"`
+	} `json:"drain"`
 }
 
-// TestRaftStatefulSetLifecycleE2E exercises the real chart deployment on a
-// kubectl-capable cluster. It is gated by RAFT_K8S_E2E=1 and never runs as
-// part of the local fallback suite.
+// TestRaftStatefulSetLifecycleE2E exercises a healthy lifecycle on the real
+// chart deployment. Shrinking is stepwise because no D4 remedy branch is
+// selected: direct multi-ordinal shrink is measured only by the experiment
+// harness, never silently accepted here.
 func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
+	cluster, ctx, cancel := newE2ECluster(t)
+	defer cancel()
+
+	pods := cluster.waitPodsReady(ctx, 3)
+	baseline := cluster.status(ctx, pods[0].Name)
+	assertSingleClusterID(ctx, t, cluster, pods)
+	requireMemberIDs(t, baseline, serverIDs(3))
+	cluster.assertStatefulSetInvariants(t, cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 3))
+	cluster.setBaseline(pods)
+	cluster.recordTimeline(ctx, "baseline")
+
+	// Stepwise scale down keeps quorum at every step.
+	cluster.scale(ctx, 2)
+	cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 2)
+	cluster.waitPodsReady(ctx, 2)
+	cluster.checkSurvivors(ctx, []string{"gohookbridge-server-0", "gohookbridge-server-1"})
+	status := cluster.waitForMemberIDs(ctx, "gohookbridge-server-0", []string{"gohookbridge-server-0", "gohookbridge-server-1"})
+	assert.Equal(t, status.ClusterID, baseline.ClusterID, "scale-down must preserve the cluster identity")
+	cluster.setBaseline(cluster.waitPodsReady(ctx, 2))
+	cluster.recordTimeline(ctx, "scaled-to-2")
+
+	cluster.scale(ctx, 1)
+	cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 1)
+	one := cluster.waitPodsReady(ctx, 1)[0]
+	cluster.checkSurvivors(ctx, []string{"gohookbridge-server-0"})
+	status = cluster.waitForMemberIDs(ctx, "gohookbridge-server-0", []string{"gohookbridge-server-0"})
+	assert.Equal(t, status.ClusterID, baseline.ClusterID, "scale-down must preserve the cluster identity")
+	cluster.assertNoRecovery(ctx, "healthy stepwise scale-down to 1")
+	cluster.setBaseline([]corev1.Pod{one})
+	cluster.recordTimeline(ctx, "scaled-to-1")
+
+	// Scale back up stepwise with exact IDs after every step.
+	for _, want := range []int{2, 3} {
+		cluster.scale(ctx, int32(want))
+		cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), int32(want))
+		pods = cluster.waitPodsReady(ctx, want)
+		cluster.checkSurvivorsExceptNew(pods)
+		status = cluster.waitForMemberIDs(ctx, pods[0].Name, serverIDs(want))
+		assert.Equal(t, status.ClusterID, baseline.ClusterID, "scale-up must preserve the cluster identity")
+		assertSingleClusterID(ctx, t, cluster, pods)
+		cluster.setBaseline(pods)
+		cluster.recordTimeline(ctx, fmt.Sprintf("scaled-to-%d", want))
+	}
+
+	// Restart the leader and a follower: exact membership and identity stay
+	// stable, and only the targeted Pod gets a new UID.
+	leaderID := cluster.status(ctx, pods[0].Name).LeaderID
+	cluster.restartExpected(ctx, leaderID)
+	pods = cluster.waitPodsReady(ctx, 3)
+	cluster.requireExactMembership(ctx, "gohookbridge-server-0", serverIDs(3))
+	assertSingleClusterID(ctx, t, cluster, pods)
+	cluster.setBaseline(pods)
+
+	follower := ""
+	currentLeader := cluster.status(ctx, pods[0].Name).LeaderID
+	for _, pod := range pods {
+		if pod.Name != currentLeader {
+			follower = pod.Name
+			break
+		}
+	}
+	if follower != "" {
+		cluster.restartExpected(ctx, follower)
+		pods = cluster.waitPodsReady(ctx, 3)
+		cluster.requireExactMembership(ctx, "gohookbridge-server-0", serverIDs(3))
+		assertSingleClusterID(ctx, t, cluster, pods)
+		cluster.setBaseline(pods)
+	}
+	cluster.recordTimeline(ctx, "after-restarts")
+
+	// The UI is served and each pod remains Ready after the restarts.
+	base := cluster.baseURL(cluster.waitPodsReady(ctx, 1)[0])
+	readyReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/readyz", nil)
+	assert.NilError(t, err)
+	resp, err := cluster.insecureClient().Do(readyReq)
+	assert.NilError(t, err)
+	assert.Equal(t, resp.StatusCode, http.StatusOK)
+	_ = resp.Body.Close()
+	uiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/", nil)
+	assert.NilError(t, err)
+	ui, err := cluster.insecureClient().Do(uiReq)
+	assert.NilError(t, err)
+	body, _ := io.ReadAll(ui.Body)
+	_ = ui.Body.Close()
+	assert.Assert(t, strings.Contains(string(body), "<html"), "the admin SPA must be served")
+}
+
+// TestRaftParallelColdStartE2E deletes all three Pod objects in one API call
+// (the equivalent of `kubectl delete pod <0> <1> <2>`), retains the PVCs, and
+// proves Parallel reform quorum with the exact original member IDs and cluster
+// identity.
+func TestRaftParallelColdStartE2E(t *testing.T) {
+	cluster, ctx, cancel := newE2ECluster(t)
+	defer cancel()
+
+	pods := cluster.waitPodsReady(ctx, 3)
+	baseline := cluster.status(ctx, pods[0].Name)
+	requireMemberIDs(t, baseline, serverIDs(3))
+	assertSingleClusterID(ctx, t, cluster, pods)
+	oldUIDs := podUIDs(pods)
+	pvcs, err := cluster.client.CoreV1().PersistentVolumeClaims(e2eNamespace).List(ctx, metav1.ListOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, len(pvcs.Items), 3, "the baseline must retain three Raft PVCs")
+
+	assert.NilError(t, cluster.client.CoreV1().Pods(e2eNamespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{
+		LabelSelector: "app.kubernetes.io/component=server",
+	}))
+	cluster.recordTimeline(ctx, "deleted-all-pods")
+
+	pods = cluster.waitPodsReadyWithNewUIDs(ctx, oldUIDs)
+	cluster.setBaseline(pods)
+	status := cluster.waitForMemberIDs(ctx, pods[0].Name, serverIDs(3))
+	assert.Equal(t, status.ClusterID, baseline.ClusterID, "cold start must reuse the existing cluster identity")
+	assertSingleClusterID(ctx, t, cluster, pods)
+	pvcs, err = cluster.client.CoreV1().PersistentVolumeClaims(e2eNamespace).List(ctx, metav1.ListOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, len(pvcs.Items), 3, "the PVCs must be retained across simultaneous Pod deletion")
+
+	// A replicated write survives the cold start and is visible on every node.
+	channelID := fmt.Sprintf("cold-start-%d", time.Now().Unix())
+	cluster.createChannel(ctx, pods[0].Name, channelID)
+	for _, pod := range pods {
+		cluster.requireChannel(ctx, pod.Name, channelID)
+	}
+	cluster.recordTimeline(ctx, "cold-start-converged")
+}
+
+// TestRaftExistingPodContainerRestartE2E restarts only the container inside an
+// existing Pod object (no Pod deletion) and proves membership and identity are
+// unchanged. This is deliberately not described as "any node reboot".
+func TestRaftExistingPodContainerRestartE2E(t *testing.T) {
+	cluster, ctx, cancel := newE2ECluster(t)
+	defer cancel()
+
+	pods := cluster.waitPodsReady(ctx, 3)
+	baseline := cluster.status(ctx, pods[0].Name)
+	requireMemberIDs(t, baseline, serverIDs(3))
+	assertSingleClusterID(ctx, t, cluster, pods)
+	cluster.setBaseline(pods)
+
+	leaderID := cluster.status(ctx, pods[0].Name).LeaderID
+	target := ""
+	for _, pod := range pods {
+		if pod.Name != leaderID {
+			target = pod.Name
+			break
+		}
+	}
+	if target == "" {
+		t.Fatal("no follower available for a container restart")
+	}
+	oldUID := cluster.baselineUIDs[target]
+	oldRestarts := cluster.baselineRestarts[target]
+
+	// Terminating PID 1 makes kubelet restart the container in place.
+	cluster.execInContainer(ctx, target, "sh", "-c", "kill -TERM 1")
+	deadline := time.Now().Add(5 * time.Minute)
+	for time.Now().Before(deadline) {
+		pod, err := cluster.client.CoreV1().Pods(e2eNamespace).Get(ctx, target, metav1.GetOptions{})
+		if err == nil && pod.UID == oldUID && containerRestarts(*pod) > oldRestarts && podReady(*pod) {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	pod, err := cluster.client.CoreV1().Pods(e2eNamespace).Get(ctx, target, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, pod.UID, oldUID, "a container restart must not replace the Pod object")
+	assert.Assert(t, containerRestarts(*pod) > oldRestarts, "the container must have restarted")
+
+	pods = cluster.waitPodsReady(ctx, 3)
+	status := cluster.waitForMemberIDs(ctx, "gohookbridge-server-0", serverIDs(3))
+	assert.Equal(t, status.ClusterID, baseline.ClusterID, "a container restart must preserve the cluster identity")
+	for _, other := range pods {
+		if other.Name == target {
+			continue
+		}
+		assert.Equal(t, other.UID, cluster.baselineUIDs[other.Name], "%s must not be replaced", other.Name)
+	}
+	assertSingleClusterID(ctx, t, cluster, pods)
+	cluster.setBaseline(pods)
+	cluster.recordTimeline(ctx, "container-restart-converged")
+}
+
+// TestRaftScaleDownExperimentE2E is the D8 discriminating harness. Run it
+// against an install at each grace value with RAFT_K8S_EXPERIMENT=1,
+// RAFT_K8S_E2E=1 and RAFT_EXPERIMENT_GRACE=60 or 120. It performs three
+// measured direct 3->1 shrink repetitions per invocation, records the
+// timestamped evidence, and prints an H1-H5 classification. It never selects a
+// remedy branch itself.
+func TestRaftScaleDownExperimentE2E(t *testing.T) {
+	if os.Getenv("RAFT_K8S_E2E") != "1" {
+		t.Skip("RAFT_K8S_E2E=1 is required")
+	}
+	if os.Getenv("RAFT_K8S_EXPERIMENT") != "1" {
+		t.Skip("RAFT_K8S_EXPERIMENT=1 is required to run the D8 experiment")
+	}
+	grace := 60
+	if raw := os.Getenv("RAFT_EXPERIMENT_GRACE"); raw != "" {
+		if _, err := fmt.Sscanf(raw, "%d", &grace); err != nil || (grace != 60 && grace != 120) {
+			t.Fatalf("RAFT_EXPERIMENT_GRACE must be 60 or 120, got %q", raw)
+		}
+	}
+
+	cluster, ctx, cancel := newE2ECluster(t)
+	defer cancel()
+	sts := cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 3)
+	assert.Equal(t, int(*sts.Spec.Template.Spec.TerminationGracePeriodSeconds), grace,
+		"the deployed termination grace period must match RAFT_EXPERIMENT_GRACE")
+
+	for rep := 1; rep <= 3; rep++ {
+		pods := cluster.waitPodsReady(ctx, 3)
+		baselineStatus := cluster.status(ctx, pods[0].Name)
+		requireMemberIDs(t, baselineStatus, serverIDs(3))
+		assertSingleClusterID(ctx, t, cluster, pods)
+		cluster.ensureHighestOrdinalLeader(ctx)
+		cluster.setBaseline(pods)
+		before := cluster.experimentSnapshot(ctx, pods)
+
+		start := time.Now()
+		cluster.scale(ctx, 1)
+		observation := cluster.observeShrink(ctx, start, before)
+		elapsed := time.Since(start)
+		outcome := classifyExperiment(observation, elapsed, time.Duration(grace)*time.Second)
+		t.Logf("D8 EXPERIMENT grace=%ds rep=%d elapsed=%s outcome=%s observation=%+v", grace, rep, elapsed, outcome, observation)
+
+		// Restore the baseline for the next repetition without hiding
+		// evidence from this one. Reset the drift baseline so an observed
+		// recovery restart is recorded, not re-raised during restore.
+		cluster.setBaseline(cluster.waitPodsReady(ctx, 1))
+		cluster.scale(ctx, 3)
+		cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 3)
+		restored := cluster.waitPodsReady(ctx, 3)
+		cluster.waitForMemberIDs(ctx, restored[0].Name, serverIDs(3))
+		cluster.setBaseline(restored)
+		cluster.recordTimeline(ctx, fmt.Sprintf("experiment-grace-%d-rep-%d-restored", grace, rep))
+	}
+}
+
+func newE2ECluster(t *testing.T) (*e2eCluster, context.Context, context.CancelFunc) {
+	t.Helper()
 	if os.Getenv("RAFT_K8S_E2E") != "1" {
 		t.Skip("RAFT_K8S_E2E=1 is required")
 	}
@@ -72,78 +338,16 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	assert.NilError(t, err)
 	client, err := kubernetes.NewForConfig(cfg)
 	assert.NilError(t, err)
-	cluster := &e2eCluster{t: t, client: client, namespace: e2eNamespace}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
-	defer cancel()
-
-	sts := cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 3)
-	cluster.assertStatefulSetInvariants(t, sts)
-
-	pods := cluster.waitPodsReady(ctx, 3)
-	statuses := make(map[string]raftStatus, len(pods))
-	clusterIDs := make(map[string]struct{})
-	for _, pod := range pods {
-		status := cluster.status(ctx, pod)
-		statuses[pod.Name] = status
-		assert.Assert(t, status.Ready, "%s is not Ready", pod.Name)
-		assert.Equal(t, len(status.Members), 3, "%s must report three committed members", pod.Name)
-		clusterIDs[status.ClusterID] = struct{}{}
-	}
-	assert.Equal(t, len(clusterIDs), 1, "all pods must share exactly one cluster identity")
-
-	// Replicas-only scale down and back up through the live desired reconciler.
-	cluster.scale(ctx, 1)
-	cluster.waitPodsReady(ctx, 1)
-	cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 1)
-	one := cluster.waitPodsReady(ctx, 1)[0]
-	assert.Equal(t, len(cluster.waitForMembers(ctx, one, 1).Members), 1, "scale-down must commit a single voter")
-
-	cluster.scale(ctx, 3)
-	cluster.waitStatefulSet(ctx, fmt.Sprintf("%s-server", e2eRelease), 3)
-	pods = cluster.waitPodsReady(ctx, 3)
-	baseline := cluster.waitForMembers(ctx, pods[0], 3)
-	for _, pod := range pods {
-		status := cluster.waitForMembers(ctx, pod, 3)
-		assert.Equal(t, status.ClusterID, baseline.ClusterID, "%s must share the cluster identity after scale-up", pod.Name)
-	}
-
-	// Restart the leader and a follower; membership and identity stay stable.
-	leaderID := cluster.status(ctx, pods[0]).LeaderID
-	for _, pod := range pods {
-		if pod.Name == leaderID {
-			cluster.restartPod(ctx, pod.Name)
-			break
-		}
-	}
-	cluster.waitPodsReady(ctx, 3)
-	pods = cluster.waitPodsReady(ctx, 3)
-	var follower string
-	for _, pod := range pods {
-		if pod.Name != cluster.status(ctx, pods[0]).LeaderID {
-			follower = pod.Name
-			break
-		}
-	}
-	if follower != "" {
-		cluster.restartPod(ctx, follower)
-		cluster.waitPodsReady(ctx, 3)
-	}
-
-	// The UI is served and each pod remains Ready after the restarts.
-	base := cluster.baseURL(pods[0])
-	readyReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/readyz", nil)
-	assert.NilError(t, err)
-	resp, err := cluster.insecureClient().Do(readyReq)
-	assert.NilError(t, err)
-	assert.Equal(t, resp.StatusCode, http.StatusOK)
-	_ = resp.Body.Close()
-	uiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/", nil)
-	assert.NilError(t, err)
-	ui, err := cluster.insecureClient().Do(uiReq)
-	assert.NilError(t, err)
-	body, _ := io.ReadAll(ui.Body)
-	_ = ui.Body.Close()
-	assert.Assert(t, strings.Contains(string(body), "<html"), "the admin SPA must be served")
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Minute)
+	return &e2eCluster{
+		t:                t,
+		client:           client,
+		restConfig:       cfg,
+		namespace:        e2eNamespace,
+		baselineUIDs:     map[string]types.UID{},
+		baselineRestarts: map[string]int32{},
+		expectedRestarts: map[string]bool{},
+	}, ctx, cancel
 }
 
 func (c *e2eCluster) assertStatefulSetInvariants(t *testing.T, sts *appsv1.StatefulSet) {
@@ -151,7 +355,7 @@ func (c *e2eCluster) assertStatefulSetInvariants(t *testing.T, sts *appsv1.State
 	assert.Equal(t, sts.Spec.PodManagementPolicy, appsv1.ParallelPodManagement)
 	assert.Equal(t, sts.Spec.UpdateStrategy.Type, appsv1.RollingUpdateStatefulSetStrategyType)
 	assert.Assert(t, sts.Spec.UpdateStrategy.RollingUpdate != nil && *sts.Spec.UpdateStrategy.RollingUpdate.Partition == 0)
-	assert.Assert(t, sts.Spec.Template.Spec.TerminationGracePeriodSeconds != nil && *sts.Spec.Template.Spec.TerminationGracePeriodSeconds == 60)
+	assert.Assert(t, sts.Spec.Template.Spec.TerminationGracePeriodSeconds != nil)
 
 	var server *corev1.Container
 	for i := range sts.Spec.Template.Spec.Containers {
@@ -177,46 +381,36 @@ func (c *e2eCluster) assertStatefulSetInvariants(t *testing.T, sts *appsv1.State
 
 func (c *e2eCluster) waitStatefulSet(ctx context.Context, name string, replicas int32) *appsv1.StatefulSet {
 	c.t.Helper()
-	deadline := time.Now().Add(10 * time.Minute)
+	deadline := time.Now().Add(e2eScaleUpTimeout)
 	for time.Now().Before(deadline) {
 		sts, err := c.client.AppsV1().StatefulSets(c.namespace).Get(ctx, name, metav1.GetOptions{})
-		if err == nil && sts.Status.ReadyReplicas == replicas {
+		if err == nil && sts.Status.ReadyReplicas == replicas && sts.Status.ObservedGeneration >= sts.Generation {
 			return sts
 		}
 		time.Sleep(2 * time.Second)
 	}
 	sts, _ := c.client.AppsV1().StatefulSets(c.namespace).Get(ctx, name, metav1.GetOptions{})
+	c.dumpLogs(ctx)
 	c.t.Fatalf("StatefulSet %s did not reach %d ready replicas: %+v", name, replicas, sts)
 	return nil
 }
 
 func (c *e2eCluster) waitPodsReady(ctx context.Context, want int) []corev1.Pod {
 	c.t.Helper()
-	deadline := time.Now().Add(10 * time.Minute)
+	deadline := time.Now().Add(e2eScaleUpTimeout)
 	for time.Now().Before(deadline) {
 		pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
 		if err == nil && len(pods.Items) == want {
-			ready := make([]corev1.Pod, 0, want)
+			sort.Slice(pods.Items, func(i, j int) bool { return pods.Items[i].Name < pods.Items[j].Name })
 			allReady := true
 			for _, pod := range pods.Items {
-				if pod.Status.Phase != corev1.PodRunning || len(pod.Status.PodIP) == 0 {
+				if !podReady(pod) {
 					allReady = false
 					break
 				}
-				isReady := false
-				for _, condition := range pod.Status.Conditions {
-					if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
-						isReady = true
-					}
-				}
-				if !isReady {
-					allReady = false
-					break
-				}
-				ready = append(ready, pod)
 			}
 			if allReady {
-				return ready
+				return pods.Items
 			}
 		}
 		time.Sleep(2 * time.Second)
@@ -226,28 +420,259 @@ func (c *e2eCluster) waitPodsReady(ctx context.Context, want int) []corev1.Pod {
 	return nil
 }
 
-// waitForMembers polls one pod's committed configuration until it reports the
-// expected voter count. Membership converges through committed Raft
-// operations (one descending removal per reconciler pass), so an immediate
-// read after `kubectl scale` races the reconciler.
-func (c *e2eCluster) waitForMembers(ctx context.Context, pod corev1.Pod, want int) raftStatus {
+// waitPodsReadyWithNewUIDs waits for a full Ready set whose Pod UIDs all
+// differ from the pre-deletion set. Terminating pods can still report Ready,
+// so readiness alone is not evidence of recreation.
+func (c *e2eCluster) waitPodsReadyWithNewUIDs(ctx context.Context, old map[string]types.UID) []corev1.Pod {
 	c.t.Helper()
-	deadline := time.Now().Add(3 * time.Minute)
-	var status raftStatus
+	deadline := time.Now().Add(e2eScaleUpTimeout)
 	for time.Now().Before(deadline) {
-		status = c.status(ctx, pod)
-		if len(status.Members) == want {
-			return status
+		pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
+		if err == nil && len(pods.Items) == 3 {
+			recreated := true
+			allReady := true
+			for _, pod := range pods.Items {
+				if old[pod.Name] == pod.UID {
+					recreated = false
+				}
+				if !podReady(pod) {
+					allReady = false
+				}
+			}
+			if recreated && allReady {
+				sort.Slice(pods.Items, func(i, j int) bool { return pods.Items[i].Name < pods.Items[j].Name })
+				return pods.Items
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+	c.dumpLogs(ctx)
+	c.t.Fatal("the three Pod objects were not recreated with new UIDs")
+	return nil
+}
+
+func podReady(pod corev1.Pod) bool {
+	if pod.Status.Phase != corev1.PodRunning || len(pod.Status.PodIP) == 0 {
+		return false
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+func containerRestarts(pod corev1.Pod) int32 {
+	var total int32
+	for _, status := range pod.Status.ContainerStatuses {
+		total += status.RestartCount
+	}
+	return total
+}
+
+func podUIDs(pods []corev1.Pod) map[string]types.UID {
+	out := make(map[string]types.UID, len(pods))
+	for _, pod := range pods {
+		out[pod.Name] = pod.UID
+	}
+	return out
+}
+
+func serverIDs(want int) []string {
+	ids := make([]string, 0, want)
+	for i := 0; i < want; i++ {
+		ids = append(ids, fmt.Sprintf("gohookbridge-server-%d", i))
+	}
+	return ids
+}
+
+func memberIDs(status raftStatus) []string {
+	ids := make([]string, 0, len(status.Members))
+	for _, member := range status.Members {
+		ids = append(ids, member.ID)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func requireMemberIDs(t *testing.T, status raftStatus, exactIDs []string) {
+	t.Helper()
+	want := append([]string(nil), exactIDs...)
+	sort.Strings(want)
+	got := memberIDs(status)
+	if !equalStringSets(got, want) {
+		t.Fatalf("committed membership must contain exactly the expected ordinal IDs: got %v want %v", got, want)
+	}
+}
+
+func (c *e2eCluster) setBaseline(pods []corev1.Pod) {
+	c.baselineUIDs = make(map[string]types.UID, len(pods))
+	c.baselineRestarts = make(map[string]int32, len(pods))
+	for _, pod := range pods {
+		c.baselineUIDs[pod.Name] = pod.UID
+		c.baselineRestarts[pod.Name] = containerRestarts(pod)
+	}
+	c.expectedRestarts = map[string]bool{}
+}
+
+// checkSurvivors proves the named surviving Pods kept their UID and restart
+// count. Any unexpected restart or recovery log is a hard failure.
+func (c *e2eCluster) checkSurvivors(ctx context.Context, names []string) {
+	c.t.Helper()
+	pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
+	assert.NilError(c.t, err)
+	byName := make(map[string]corev1.Pod, len(pods.Items))
+	for _, pod := range pods.Items {
+		byName[pod.Name] = pod
+	}
+	for _, name := range names {
+		pod, ok := byName[name]
+		if !ok {
+			c.t.Fatalf("expected surviving Pod %s is absent", name)
+		}
+		if uid, known := c.baselineUIDs[name]; known {
+			assert.Equal(c.t, pod.UID, uid, "%s must not be replaced during a healthy shrink", name)
+		}
+		if restarts, known := c.baselineRestarts[name]; known {
+			assert.Assert(c.t, containerRestarts(pod) <= restarts, "%s must not restart during a healthy shrink", name)
+		}
+	}
+	c.assertNoRecovery(ctx, "healthy shrink survivors")
+}
+
+// checkSurvivorsExceptNew asserts every previously known Pod kept its UID
+// while allowing the expected new ordinal Pods of a scale-up.
+func (c *e2eCluster) checkSurvivorsExceptNew(pods []corev1.Pod) {
+	c.t.Helper()
+	for _, pod := range pods {
+		if uid, known := c.baselineUIDs[pod.Name]; known {
+			assert.Equal(c.t, pod.UID, uid, "%s must not be replaced during scale-up", pod.Name)
+		}
+	}
+}
+
+func (c *e2eCluster) restartExpected(ctx context.Context, name string) {
+	c.t.Helper()
+	c.expectedRestarts[name] = true
+	assert.NilError(c.t, c.client.CoreV1().Pods(c.namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+	// A terminating Pod can still report Ready. Wait for the object to be
+	// gone so the next readiness check observes the replacement UID; the
+	// caller then reasserts exact IDs and setBaseline clears the expectation.
+	deadline := time.Now().Add(5 * time.Minute)
+	for time.Now().Before(deadline) {
+		_, err := c.client.CoreV1().Pods(c.namespace).Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	c.t.Fatalf("Pod %s was not deleted", name)
+}
+
+func (c *e2eCluster) assertNoRecovery(ctx context.Context, scenario string) {
+	c.t.Helper()
+	pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
+	if err != nil {
+		c.recordLogError("list pods before recovery scan", err)
+		return
+	}
+	for _, pod := range pods.Items {
+		for _, previous := range []bool{false, true} {
+			logs := c.podLogs(ctx, pod.Name, previous)
+			if strings.Contains(logs, "recovered single-node cluster") || strings.Contains(logs, "cleared stale raft state") || strings.Contains(logs, "restarting to force single-node recovery") {
+				c.t.Fatalf("%s: %s shows an unexpected recovery marker (previous=%v)", scenario, pod.Name, previous)
+			}
+		}
+	}
+}
+
+func (c *e2eCluster) waitForMemberIDs(ctx context.Context, name string, exactIDs []string) raftStatus {
+	c.t.Helper()
+	deadline := time.Now().Add(e2eMemberTimeout)
+	var last raftStatus
+	var lastErr error
+	for time.Now().Before(deadline) {
+		c.checkPodDrift(ctx)
+		status, err := c.statusOnce(ctx, name)
+		if err == nil {
+			last = status
+			lastErr = nil
+			if equalStringSets(memberIDs(status), exactIDs) {
+				return status
+			}
+		} else {
+			lastErr = err
 		}
 		select {
 		case <-ctx.Done():
-			c.t.Fatalf("context cancelled waiting for %d members: %v", want, ctx.Err())
+			c.dumpLogs(ctx)
+			c.t.Fatalf("context cancelled waiting for exact membership %v: %v (last: %v)", exactIDs, ctx.Err(), lastErr)
 		case <-time.After(2 * time.Second):
 		}
 	}
 	c.dumpLogs(ctx)
-	c.t.Fatalf("membership did not converge to %d voters (last reported %d)", want, len(status.Members))
-	return status
+	c.recordTimeline(ctx, "membership-timeout")
+	c.t.Fatalf("membership did not converge to %v (last reported %v, last error %v)", exactIDs, memberIDs(last), lastErr)
+	return last
+}
+
+// checkPodDrift fails immediately on an unexpected Pod UID or container
+// restart during a phase that does not expect one. Expected restarts are
+// cleared by setBaseline after the phase's assertions.
+func (c *e2eCluster) checkPodDrift(ctx context.Context) {
+	c.t.Helper()
+	pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
+	if err != nil {
+		c.recordLogError("pod drift list", err)
+		return
+	}
+	for _, pod := range pods.Items {
+		if c.expectedRestarts[pod.Name] {
+			continue
+		}
+		if uid, known := c.baselineUIDs[pod.Name]; known && pod.UID != uid {
+			c.dumpLogs(ctx)
+			c.t.Fatalf("unexpected Pod replacement for %s during a no-churn phase", pod.Name)
+		}
+		if restarts, known := c.baselineRestarts[pod.Name]; known && containerRestarts(pod) > restarts {
+			c.dumpLogs(ctx)
+			c.t.Fatalf("unexpected container restart for %s during a no-churn phase", pod.Name)
+		}
+	}
+}
+
+func (c *e2eCluster) requireExactMembership(ctx context.Context, name string, exactIDs []string) {
+	c.t.Helper()
+	status := c.waitForMemberIDs(ctx, name, exactIDs)
+	requireMemberIDs(c.t, status, exactIDs)
+}
+
+func equalStringSets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	left := append([]string(nil), a...)
+	right := append([]string(nil), b...)
+	sort.Strings(left)
+	sort.Strings(right)
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func assertSingleClusterID(ctx context.Context, t *testing.T, c *e2eCluster, pods []corev1.Pod) {
+	t.Helper()
+	ids := make(map[string]struct{}, len(pods))
+	for _, pod := range pods {
+		status, err := c.statusOnce(ctx, pod.Name)
+		assert.NilError(t, err)
+		ids[status.ClusterID] = struct{}{}
+	}
+	assert.Equal(t, len(ids), 1, "all pods must share exactly one cluster identity")
 }
 
 func (c *e2eCluster) scale(ctx context.Context, replicas int32) {
@@ -260,15 +685,16 @@ func (c *e2eCluster) scale(ctx context.Context, replicas int32) {
 	assert.NilError(c.t, err)
 }
 
-func (c *e2eCluster) restartPod(ctx context.Context, name string) {
-	c.t.Helper()
-	err := c.client.CoreV1().Pods(c.namespace).Delete(ctx, name, metav1.DeleteOptions{})
-	assert.NilError(c.t, err)
-}
-
 func (c *e2eCluster) baseURL(pod corev1.Pod) string {
 	c.t.Helper()
 	return "https://" + net.JoinHostPort(pod.Status.PodIP, "3333")
+}
+
+func (c *e2eCluster) baseURLFor(ctx context.Context, name string) string {
+	c.t.Helper()
+	pod, err := c.client.CoreV1().Pods(c.namespace).Get(ctx, name, metav1.GetOptions{})
+	assert.NilError(c.t, err)
+	return c.baseURL(*pod)
 }
 
 // insecureClient builds the HTTPS client for direct pod dials. The ephemeral
@@ -293,7 +719,7 @@ func (c *e2eCluster) insecureClient() *http.Client {
 
 // login performs the dev-admin login and returns the authenticated client.
 // Transport-level errors are returned (not asserted) so callers can retry
-// through pod churn.
+// transport failures only.
 func (c *e2eCluster) login(ctx context.Context, base string) (*http.Client, error) {
 	client := c.insecureClient()
 	body, err := json.Marshal(map[string]string{"username": e2eAdminUser, "password": e2eAdminPassword})
@@ -316,67 +742,179 @@ func (c *e2eCluster) login(ctx context.Context, base string) (*http.Client, erro
 	return client, nil
 }
 
-// status fetches one pod's Raft status, retrying transient connection errors
-// with a bounded budget. The scale-down survivor may legitimately self-restart
-// into authorized single-node recovery while the matrix polls (see
-// docs/raft-operations.md), and removed pods disappear mid-churn; only a
-// persistent failure fails the matrix.
-func (c *e2eCluster) status(ctx context.Context, pod corev1.Pod) raftStatus {
+// statusOnce fetches one pod's Raft status exactly once. No churn is tolerated:
+// callers retry transport errors deliberately, and an unexpected Pod restart is
+// caught by checkSurvivors.
+func (c *e2eCluster) statusOnce(ctx context.Context, name string) (raftStatus, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	base := c.baseURLFor(reqCtx, name)
+	client, err := c.login(reqCtx, base)
+	if err != nil {
+		return raftStatus{}, err
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/api/raft/status", nil)
+	if err != nil {
+		return raftStatus{}, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return raftStatus{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return raftStatus{}, fmt.Errorf("raft status: unexpected status %d", resp.StatusCode)
+	}
+	var status raftStatus
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		return raftStatus{}, err
+	}
+	return status, nil
+}
+
+func (c *e2eCluster) status(ctx context.Context, name string) raftStatus {
 	c.t.Helper()
-	base := c.baseURL(pod)
+	deadline := time.Now().Add(e2eMemberTimeout)
 	var lastErr error
-	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
-		client, loginErr := c.login(ctx, base)
-		if loginErr == nil {
-			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/raft/status", nil)
-			if reqErr == nil {
-				resp, doErr := client.Do(req)
-				if doErr == nil {
-					if resp.StatusCode == http.StatusOK {
-						var status raftStatus
-						decodeErr := json.NewDecoder(resp.Body).Decode(&status)
-						_ = resp.Body.Close()
-						if decodeErr == nil {
-							return status
-						}
-						lastErr = decodeErr
-					} else {
-						_ = resp.Body.Close()
-						lastErr = fmt.Errorf("raft status: unexpected code %d", resp.StatusCode)
-					}
-				} else {
-					lastErr = doErr
-				}
-			} else {
-				lastErr = reqErr
-			}
-		} else {
-			lastErr = loginErr
+		status, err := c.statusOnce(ctx, name)
+		if err == nil {
+			return status
 		}
+		lastErr = err
 		select {
 		case <-ctx.Done():
-			c.t.Fatalf("context cancelled fetching %s status: %v (last: %v)", pod.Name, ctx.Err(), lastErr)
+			c.dumpLogs(ctx)
+			c.t.Fatalf("context cancelled fetching %s status: %v (last: %v)", name, ctx.Err(), lastErr)
 		case <-time.After(2 * time.Second):
 		}
 	}
 	c.dumpLogs(ctx)
-	c.t.Fatalf("status of %s after retries: %v", pod.Name, lastErr)
+	c.t.Fatalf("status of %s after transport retries: %v", name, lastErr)
 	return raftStatus{}
 }
 
+func (c *e2eCluster) podLogs(ctx context.Context, name string, previous bool) string {
+	c.t.Helper()
+	raw, err := c.client.CoreV1().Pods(c.namespace).GetLogs(name, &corev1.PodLogOptions{
+		Container:  "server",
+		Previous:   previous,
+		Timestamps: true,
+		TailLines:  int64Ptr(2000),
+	}).DoRaw(ctx)
+	if err != nil {
+		c.recordLogError(fmt.Sprintf("logs %s (previous=%v)", name, previous), err)
+		return ""
+	}
+	return string(raw)
+}
+
+func (c *e2eCluster) recordLogError(what string, err error) {
+	c.logErrors = append(c.logErrors, fmt.Sprintf("%s: %v", what, err))
+	c.t.Logf("log capture error: %s: %v", what, err)
+}
+
+// dumpLogs captures current and previous container logs with timestamps and
+// records every list/GetLogs error in the failure output.
 func (c *e2eCluster) dumpLogs(ctx context.Context) {
 	c.t.Helper()
 	pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
 	if err != nil {
+		c.recordLogError("dumpLogs list pods", err)
 		return
 	}
 	for _, pod := range pods.Items {
-		raw, err := c.client.CoreV1().Pods(c.namespace).GetLogs(pod.Name, &corev1.PodLogOptions{TailLines: int64Ptr(200)}).DoRaw(ctx)
-		if err == nil {
-			c.t.Logf("logs %s:\n%s", pod.Name, string(raw))
+		for _, previous := range []bool{false, true} {
+			logs := c.podLogs(ctx, pod.Name, previous)
+			if logs != "" {
+				c.t.Logf("logs %s previous=%v:\n%s", pod.Name, previous, logs)
+			}
 		}
 	}
+	if len(c.logErrors) > 0 {
+		c.t.Logf("log capture errors (%d):\n%s", len(c.logErrors), strings.Join(c.logErrors, "\n"))
+	}
+}
+
+// recordTimeline logs one timestamped member/leader/index/desired/drain/
+// termination observation per pod.
+func (c *e2eCluster) recordTimeline(ctx context.Context, label string) {
+	c.t.Helper()
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=server"})
+	if err != nil {
+		c.recordLogError("timeline list pods", err)
+		return
+	}
+	for _, pod := range pods.Items {
+		termination := ""
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.LastTerminationState.Terminated != nil {
+				termination = status.LastTerminationState.Terminated.FinishedAt.UTC().Format(time.RFC3339Nano)
+			}
+			if status.State.Terminated != nil {
+				termination = status.State.Terminated.FinishedAt.UTC().Format(time.RFC3339Nano)
+			}
+		}
+		deleting := ""
+		if pod.DeletionTimestamp != nil {
+			deleting = pod.DeletionTimestamp.UTC().Format(time.RFC3339Nano)
+		}
+		line := fmt.Sprintf("timeline %s ts=%s pod=%s uid=%s ready=%v restarts=%d deleting=%s terminated=%s",
+			label, ts, pod.Name, pod.UID, podReady(pod), containerRestarts(pod), deleting, termination)
+		if podReady(pod) {
+			if status, err := c.statusOnce(ctx, pod.Name); err == nil {
+				line += fmt.Sprintf(" members=%v leader=%s term=%d applied=%d committed=%d desired=%d/%d drain=%s/%v",
+					memberIDs(status), status.LeaderID, status.Term, status.AppliedIndex, status.CommittedIndex,
+					status.DesiredReplicas, status.DesiredGeneration, status.Drain.Mode, status.Drain.Draining)
+			} else {
+				line += fmt.Sprintf(" status_error=%v", err)
+			}
+		}
+		c.t.Log(line)
+	}
+}
+
+// execInContainer uses the kubectl binary that ships in the in-cluster
+// lifecycle runner. This avoids adding a client-go websocket dependency.
+func (c *e2eCluster) execInContainer(ctx context.Context, podName string, command ...string) {
+	c.t.Helper()
+	args := append([]string{"exec", "-n", c.namespace, podName, "-c", "server", "--"}, command...)
+	out, err := exec.CommandContext(ctx, "kubectl", args...).CombinedOutput()
+	if err != nil {
+		// kill 1 terminates the exec stream as a side effect; the restart
+		// evidence is asserted separately.
+		c.t.Logf("kubectl exec %v in %s ended: %v (output: %s)", command, podName, err, string(out))
+	}
+}
+
+func (c *e2eCluster) createChannel(ctx context.Context, podName, channelID string) {
+	c.t.Helper()
+	base := c.baseURLFor(ctx, podName)
+	client, err := c.login(ctx, base)
+	assert.NilError(c.t, err)
+	body, err := json.Marshal(map[string]string{"id": channelID})
+	assert.NilError(c.t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/channels", bytes.NewReader(body))
+	assert.NilError(c.t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	assert.NilError(c.t, err)
+	defer resp.Body.Close()
+	assert.Equal(c.t, resp.StatusCode, http.StatusCreated, "creating a probe channel must succeed")
+}
+
+func (c *e2eCluster) requireChannel(ctx context.Context, podName, channelID string) {
+	c.t.Helper()
+	base := c.baseURLFor(ctx, podName)
+	client, err := c.login(ctx, base)
+	assert.NilError(c.t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/channels/"+channelID, nil)
+	assert.NilError(c.t, err)
+	resp, err := client.Do(req)
+	assert.NilError(c.t, err)
+	defer resp.Body.Close()
+	assert.Equal(c.t, resp.StatusCode, http.StatusOK, "%s must serve the replicated channel", podName)
 }
 
 func int64Ptr(v int64) *int64 { return &v }
