@@ -7,6 +7,15 @@ Managed bootstrap/keyring Secret written by the server. Empty defaults to
 {{- end }}
 
 {{/*
+Name of the per-release ValidatingAdmissionPolicy/binding that constrains the
+server ServiceAccount's namespace-wide Secret create grant to the managed
+bootstrap Secret.
+*/}}
+{{- define "gohookbridge.raftSecretGuardName" -}}
+{{- printf "%s-%s-raft-secret-create" (include "gohookbridge.fullname" .) .Release.Namespace | trunc 63 | trimSuffix "-" -}}
+{{- end }}
+
+{{/*
 Shared at-rest KEK Secret name: existingSecret wins, else secretName, else
 "<fullname>-at-rest".
 */}}
@@ -47,6 +56,27 @@ cluster change when TLS, PKI mode, KEK, replicas, or grace is invalid.
 {{- $grace := int .Values.server.terminationGracePeriodSeconds -}}
 {{- if lt $grace 15 -}}
 {{- fail (printf "server.terminationGracePeriodSeconds must be >= 15, got %d" $grace) -}}
+{{- end -}}
+{{- $wait := int .Values.server.raft.preStopWaitTimeoutSeconds -}}
+{{- if and (ne $wait 0) (ne $wait 100) -}}
+{{- fail (printf "server.raft.preStopWaitTimeoutSeconds must be 0 or 100, got %d" $wait) -}}
+{{- end -}}
+{{- $drain := sub (sub $grace $wait) 10 -}}
+{{- if lt $drain 5 -}}
+{{- fail (printf "server.terminationGracePeriodSeconds left %ds for the Raft drain (wait %ds + 10s cleanup); at least 5s is required" $drain $wait) -}}
+{{- end -}}
+{{- if ne $wait 0 -}}
+{{- if ne $grace 180 -}}
+{{- fail (printf "server.raft.preStopWaitTimeoutSeconds=100 requires terminationGracePeriodSeconds=180, got %d" $grace) -}}
+{{- end -}}
+{{- if lt $wait (add $drain 10) -}}
+{{- fail (printf "server.raft.preStopWaitTimeoutSeconds (%ds) must be at least the higher ordinal drain (%ds) + 10s" $wait $drain) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.serviceAccount.create .Values.server.raft.secretCreateGuard.enabled -}}
+{{- if not (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy") -}}
+{{- fail "server.raft.secretCreateGuard requires the admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy API; install it on a supported cluster with deploy-time permission to create cluster-scoped admission resources, or explicitly disable the guard for a non-production deployment" -}}
+{{- end -}}
 {{- end -}}
 {{- end }}
 

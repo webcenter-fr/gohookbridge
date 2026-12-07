@@ -413,6 +413,12 @@ var ServerFlags = []cli.Flag{
 		Value:   60 * time.Second,
 		EnvVars: []string{"GOHOOKBRIDGE_RAFT_TERMINATION_GRACE_PERIOD"},
 	},
+	&cli.DurationFlag{
+		Name:    "raft-prestop-wait-timeout",
+		Usage:   "Maximum preStop wait for higher-ordinal Pod objects to disappear (only 0s or 100s; 100s requires a 180s termination grace period)",
+		Value:   0,
+		EnvVars: []string{"GOHOOKBRIDGE_RAFT_PRESTOP_WAIT_TIMEOUT"},
+	},
 	&cli.BoolFlag{
 		Name:    "raft-tls-client-auth",
 		Usage:   "Require and verify peer client certificates (mTLS)",

@@ -25,6 +25,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: {{ include "gohookbridge.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: server
     spec:
       {{- if .Values.serviceAccount.create }}
@@ -149,6 +150,10 @@ spec:
         {{- end }}
         - --raft-termination-grace-period
         - {{ printf "%ds" (int .Values.server.terminationGracePeriodSeconds) | quote }}
+        {{- if gt (int .Values.server.raft.preStopWaitTimeoutSeconds) 0 }}
+        - --raft-prestop-wait-timeout
+        - {{ printf "%ds" (int .Values.server.raft.preStopWaitTimeoutSeconds) | quote }}
+        {{- end }}
         - --nats-port
         - "{{ .Values.server.natsPort }}"
         # Cluster membership is live: the server derives NATS routes from the
@@ -196,9 +201,39 @@ spec:
         lifecycle:
           preStop:
             exec:
+              {{- if gt (int .Values.server.raft.preStopWaitTimeoutSeconds) 0 }}
+              # Evidence-gated H4 partial serialization: a bounded wait for
+              # higher-ordinal Pod objects to disappear before signalling the
+              # application drain. This is not a membership guarantee; wait
+              # expiry proceeds with concurrent drain and a non-zero exit.
+              command:
+              - /bin/sh
+              - -c
+              - |
+                ORDINAL="${POD_NAME##*-}"
+                case "$ORDINAL" in
+                  *[!0-9]*|"")
+                    echo "invalid pod ordinal $ORDINAL; continuing bounded application drain" >&2
+                    kill -TERM 1
+                    exit 1
+                    ;;
+                esac
+                /usr/local/bin/gohookbridge server raft-prestop \
+                  --namespace "$POD_NAMESPACE" \
+                  --pod-name "$POD_NAME" \
+                  --release {{ .Release.Name | quote }} \
+                  --timeout {{ .Values.server.raft.preStopWaitTimeoutSeconds | int }}s
+                rc=$?
+                kill -TERM 1
+                if [ "$rc" -ne 0 ]; then
+                  echo "preStop wait expired/failed; proceeding with partial serialization" >&2
+                  exit "$rc"
+                fi
+              {{- else }}
               # Signal only: the application performs the bounded Raft drain.
               # No sleep, LeaveCluster, or second membership operation.
               command: ["/bin/sh", "-c", "kill -TERM 1"]
+              {{- end }}
         {{- with .Values.server.probes }}
         startupProbe:
           httpGet:

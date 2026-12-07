@@ -17,12 +17,13 @@ rules:
 # The managed SecretBootstrapProvider is the only runtime writer of CA/keyring/
 # identity/bootstrap state, and the generation store may update only the
 # "generation" key. Reads and every update stay scoped to the named managed
-# bootstrap Secret. The create verb must be granted WITHOUT resourceNames:
-# Kubernetes RBAC cannot restrict create by resource name (the object's name is
-# unknown at authorization time), and upstream's first-boot contract requires
-# the bootstrap node to create this Secret — an existing-but-empty Secret is
-# a fatal recovery-source error, not a claimable state. There is still no
-# delete, no list, and no wildcard verb.
+# bootstrap Secret. The create verb is namespace-wide because Kubernetes RBAC
+# cannot name-scope create; it is NOT a name-scoped create grant. The per-release
+# ValidatingAdmissionPolicy/binding in raft-secret-admission.yaml restricts that
+# grant to the exact managed Secret. Upstream's first-boot contract requires the
+# bootstrap node to create this Secret (an existing-but-empty Secret is a fatal
+# recovery-source error, not a claimable state). There is still no delete, no
+# list, and no wildcard verb.
 - apiGroups: [""]
   resources: ["secrets"]
   verbs: ["create"]
@@ -58,6 +59,13 @@ rules:
   resources: ["statefulsets"]
   resourceNames: ["{{ include "gohookbridge.fullname" . }}-server"]
   verbs: ["get"]
+{{- if gt (int .Values.server.raft.preStopWaitTimeoutSeconds) 0 }}
+# The bounded preStop helper only observes same-release server Pod objects to
+# sequence SIGTERM; it performs no membership or Secret operation.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

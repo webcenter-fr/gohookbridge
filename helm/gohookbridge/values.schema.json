@@ -74,6 +74,21 @@
         "raft": {
           "type": "object",
           "properties": {
+            "preStopWaitTimeoutSeconds": {
+              "type": "integer",
+              "enum": [
+                0,
+                100
+              ]
+            },
+            "secretCreateGuard": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
+            },
             "tls": {
               "type": "object",
               "properties": {

@@ -12,22 +12,40 @@ import (
 )
 
 func TestDrainBudget(t *testing.T) {
-	t.Run("default grace reserves ten seconds", func(t *testing.T) {
-		budget, err := drainBudget(60 * time.Second)
-		assert.NilError(t, err)
-		assert.Equal(t, budget, 50*time.Second)
-	})
-
-	t.Run("minimum grace leaves exactly five seconds", func(t *testing.T) {
-		budget, err := drainBudget(15 * time.Second)
-		assert.NilError(t, err)
-		assert.Equal(t, budget, 5*time.Second)
-	})
-
-	t.Run("grace below the minimum is rejected", func(t *testing.T) {
-		_, err := drainBudget(14 * time.Second)
-		assert.Assert(t, err != nil)
-	})
+	tests := []struct {
+		name    string
+		grace   time.Duration
+		wait    time.Duration
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "minimum zero-wait configuration", grace: 15 * time.Second, wait: 0, want: 5 * time.Second},
+		{name: "default zero-wait configuration", grace: 60 * time.Second, wait: 0, want: 50 * time.Second},
+		{name: "H1 zero-wait configuration", grace: 120 * time.Second, wait: 0, want: 110 * time.Second},
+		{name: "H4 serialized configuration", grace: 180 * time.Second, wait: 100 * time.Second, want: 70 * time.Second},
+		{name: "grace below the minimum", grace: 14 * time.Second, wait: 0, wantErr: true},
+		{name: "unsupported wait", grace: 180 * time.Second, wait: 50 * time.Second, wantErr: true},
+		{name: "negative wait", grace: 180 * time.Second, wait: -time.Second, wantErr: true},
+		{name: "H4 wait without H4 grace", grace: 120 * time.Second, wait: 100 * time.Second, wantErr: true},
+		{name: "H4 wait requires the H4 grace split", grace: 15 * time.Second, wait: 100 * time.Second, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			budget, err := drainBudget(tc.grace, tc.wait)
+			if tc.wantErr {
+				assert.Assert(t, err != nil)
+				return
+			}
+			assert.NilError(t, err)
+			assert.Equal(t, budget, tc.want)
+			// grace = wait + drain + 10s cleanup, and a non-zero wait covers
+			// the higher ordinal's drain plus the 10s margin.
+			assert.Equal(t, tc.grace, tc.wait+budget+shutdownCleanupReserve)
+			if tc.wait != 0 {
+				assert.Assert(t, tc.wait >= budget+preStopMargin)
+			}
+		})
+	}
 }
 
 func TestRunDrainsOnceBeforeHTTPShutdown(t *testing.T) {

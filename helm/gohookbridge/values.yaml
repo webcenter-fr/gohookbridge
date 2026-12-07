@@ -29,6 +29,16 @@ server:
     leaderWaitTimeout: "60s"
     # Scale Raft election/heartbeat/lease timeouts (flag default stays 1.0).
     performanceMultiplier: 5.0
+    # Bound the preStop ordinal-serializing wait. Only 0 (signal-only preStop)
+    # and 100 (the evidence-gated H4 helper) are accepted; 100 requires
+    # terminationGracePeriodSeconds=180 so the split is 100s wait + 70s drain +
+    # 10s cleanup and preStopWait >= drainBudget + 10s.
+    preStopWaitTimeoutSeconds: 0
+    # Restrict the namespace-wide Secret create grant to the exact managed
+    # bootstrap Secret through a per-release ValidatingAdmissionPolicy and
+    # binding. Disabling this is not production-supported.
+    secretCreateGuard:
+      enabled: true
     # Clear stale Raft state and bootstrap a fresh cluster. Manual
     # quorum-loss recovery only; leave false for steady state. An explicit
     # scale-down to one replica is recovered automatically (RecoverCluster,

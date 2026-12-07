@@ -63,7 +63,9 @@ type Server struct {
 	cancelCtx        context.CancelFunc
 
 	terminationGracePeriod time.Duration
+	preStopWaitTimeout     time.Duration
 	drainRaft              func(context.Context) (goraft.ShutdownMode, error)
+	preStopExpired         prometheus.Counter
 }
 
 // listenerConfig holds the resolved bind addresses for the internal and public
@@ -239,11 +241,12 @@ func NewServer(c *cli.Context) (*Server, error) {
 	if terminationGrace <= 0 {
 		terminationGrace = 60 * time.Second
 	}
+	preStopWait := c.Duration("raft-prestop-wait-timeout")
 	pkiMode, err := parsePKIMode(c.String("raft-tls-pki-mode"))
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRaftTimings(terminationGrace, c.Duration("raft-tls-validity"), c.Duration("raft-tls-safety-margin"),
+	if err := validateRaftTimings(terminationGrace, preStopWait, c.Duration("raft-tls-validity"), c.Duration("raft-tls-safety-margin"),
 		c.Duration("raft-tls-ca-validity"), c.Duration("raft-tls-rotation-period"),
 		c.Duration("raft-tls-rotation-check-interval"), c.Duration("raft-tls-reload-poll-interval")); err != nil {
 		return nil, err
@@ -319,6 +322,11 @@ func NewServer(c *cli.Context) (*Server, error) {
 	registry := prometheus.NewRegistry()
 	raftMetrics := observ.NewPrometheusMetrics(registry)
 	identityWatcher := newClusterIdentityWatcher(registry)
+	preStopExpired := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "gohookbridge_raft_prestop_wait_expired_total",
+		Help: "Number of bounded preStop waits that expired or failed and continued with partial serialization.",
+	})
+	registry.MustRegister(preStopExpired)
 
 	rs, err := repository.NewRaftStore(repository.RaftConfig{
 		Dir:                      c.String("raft-dir"),
@@ -733,7 +741,9 @@ func NewServer(c *cli.Context) (*Server, error) {
 		httpServer:             internalHTTPServer,
 		publicHTTPServer:       publicHTTPServer,
 		terminationGracePeriod: terminationGrace,
+		preStopWaitTimeout:     preStopWait,
 		drainRaft:              rs.DrainForShutdown,
+		preStopExpired:         preStopExpired,
 	}, nil
 }
 
@@ -762,16 +772,31 @@ func (s *Server) serve(srv *http.Server) error {
 	}
 }
 
-// drainBudget returns the time available for the Raft drain: the total pod
-// grace period minus the reserved HTTP/process cleanup window. The result is at
-// least 5 seconds and the total grace at least 15 seconds.
-func drainBudget(grace time.Duration) (time.Duration, error) {
+// drainBudget returns the time available for the Raft drain:
+// grace - preStopWait - cleanupReserve. The total grace is at least 15 seconds,
+// at least 5 seconds must remain for the drain, and the only supported wait is
+// 0s (signal-only preStop) or 100s (the evidence-gated H4 helper, which
+// requires exactly 180s total grace and leaves 70s to drain). With a non-zero
+// wait the wait must also cover the higher ordinals' drain budget plus a 10s
+// margin. The highest ordinal uses the same 70s budget and only skips polling.
+func drainBudget(grace, preStopWait time.Duration) (time.Duration, error) {
 	if grace < minTerminationGracePeriod {
 		return 0, fmt.Errorf("termination grace period must be at least %s, got %s", minTerminationGracePeriod, grace)
 	}
-	budget := grace - shutdownCleanupReserve
-	if budget < 5*time.Second {
-		return 0, fmt.Errorf("raft drain budget must be at least 5s, got %s", budget)
+	if preStopWait != preStopNoWait && preStopWait != preStopH4Wait {
+		return 0, fmt.Errorf("preStop wait must be 0s or %s, got %s", preStopH4Wait, preStopWait)
+	}
+	budget := grace - preStopWait - shutdownCleanupReserve
+	if budget < preStopMinDrain {
+		return 0, fmt.Errorf("raft drain budget must be at least %s, got %s", preStopMinDrain, budget)
+	}
+	if preStopWait != preStopNoWait {
+		if grace != preStopH4Grace {
+			return 0, fmt.Errorf("preStop wait %s requires a %s termination grace period, got %s", preStopWait, preStopH4Grace, grace)
+		}
+		if preStopWait < budget+preStopMargin {
+			return 0, fmt.Errorf("preStop wait %s must be at least the higher-ordinal drain (%s) + %s", preStopWait, budget, preStopMargin)
+		}
 	}
 	return budget, nil
 }
@@ -806,10 +831,11 @@ func (s *Server) Run(ctx context.Context) error {
 		defer close(shutdownDone)
 		<-runCtx.Done()
 		fmt.Fprintf(os.Stderr, "shutdown observed; draining raft before HTTP shutdown\n")
-		budget, budgetErr := drainBudget(s.terminationGracePeriod)
+		s.consumePreStopExpiryMarker()
+		budget, budgetErr := drainBudget(s.terminationGracePeriod, s.preStopWaitTimeout)
 		if budgetErr != nil {
 			fmt.Fprintf(os.Stderr, "WARNING: invalid termination grace period: %v\n", budgetErr)
-			budget = 5 * time.Second
+			budget = preStopMinDrain
 		}
 		drainCtx, cancelDrain := context.WithTimeout(context.WithoutCancel(runCtx), budget)
 		mode, drainErr := s.drainRaft(drainCtx)

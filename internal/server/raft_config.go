@@ -32,10 +32,14 @@ func parsePKIMode(raw string) (config.PKIMode, error) {
 
 // validateRaftTimings validates the lifecycle durations before any default can
 // mask a misconfiguration. The application grace period must equal the kubelet
-// grace and cover at least 5 seconds of drain plus 10 seconds of cleanup.
-func validateRaftTimings(grace, leafValidity, safetyMargin, caValidity, rotationPeriod, rotationCheck, reloadPoll time.Duration) error {
+// grace and cover at least 5 seconds of drain plus 10 seconds of cleanup; a
+// non-zero preStop wait must leave the single supported H4 split intact.
+func validateRaftTimings(grace, preStopWait, leafValidity, safetyMargin, caValidity, rotationPeriod, rotationCheck, reloadPoll time.Duration) error {
 	if grace < minTerminationGracePeriod {
 		return fmt.Errorf("--raft-termination-grace-period must be at least %s, got %s", minTerminationGracePeriod, grace)
+	}
+	if _, err := drainBudget(grace, preStopWait); err != nil {
+		return err
 	}
 	if caValidity <= 0 {
 		return fmt.Errorf("--raft-tls-ca-validity must be positive, got %s", caValidity)
