@@ -386,7 +386,7 @@ fencing, and single-replica recovery are provided by
   bounded wait for higher-ordinal Pod objects before the signal; it is partial
   serialization, not a membership guarantee. Ordinary restarts keep the voter
   set; scale-down is observation-only and waits for the desired leader's
-  committed removal before persisting a tombstone (`go-raft v1.1.0`). There is
+  committed removal before persisting a tombstone (`go-raft v1.1.1`). There is
   no `LeaveCluster` or self-removal fallback. Direct multi-ordinal shrink
   (3→1, 5→1) is supported — a removed leader transfers to a desired survivor —
   and is the primary lifecycle-gate case; stepwise 3→2→1 is an additional case.

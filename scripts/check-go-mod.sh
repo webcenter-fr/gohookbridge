@@ -18,7 +18,7 @@ forbidden=()
 #   - mgutz/ansi, mitchellh/mapstructure, cenkalti/backoff.v1: internal/client
 #     and internal/server CLI output/decoding/retry code; replacing them is
 #     tracked separately from the Raft lifecycle work.
-#   - disaster37/goca: required again (indirect, via go-raft v1.1.0) by the
+#   - disaster37/goca: required again (indirect, via go-raft v1.1.1) by the
 #     approved managed-CA SecretBootstrapProvider (the F14 "no auto-CA" policy
 #     was explicitly reversed for this change). Removing it would break
 #     managed SharedCA. These produce a warning, not a failure: move an entry

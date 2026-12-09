@@ -1,19 +1,22 @@
 # go-raft drain defect: NATS SIGTERM race and leader-self-removal ordering
 
-**Status: resolved upstream in `github.com/disaster37/go-raft v1.1.0`.** The
+**Status: resolved upstream in `github.com/disaster37/go-raft v1.1.0`, with the
+last observation gap closed in v1.1.1.** The
 downstream SIGTERM race was fixed here first (`NoSigs: true`, single signal
 owner in `Server.Run`). The remaining direct 3→1 leader-handoff defect (H2) and
 the `IsRemoved`/uncommitted-`GetConfiguration` hazard were fixed in go-raft
 v1.1.0 (upstream issue #4): a draining undesired node never removes itself, a
 leader that becomes undesired mid-drain transfers to a desired survivor, and
 `ShutdownScaleDown` requires committed absence via
-`Node.CommittedConfiguration`/`Node.RemoveServerAt`. This branch now consumes
-v1.1.0; direct 3→1 is the primary lifecycle-gate assertion. The sections below
-are retained as the pre-fix evidence. No downstream workaround remains.
+`Node.CommittedConfiguration`/`Node.RemoveServerAt`. v1.1.1 (upstream issue #7)
+adds the bounded removal catch-up that lets a lagging removed follower prove
+absence. This branch now consumes v1.1.1; direct 3→1 is the primary
+lifecycle-gate assertion. The sections below are retained as the pre-fix
+evidence. No downstream workaround remains.
 
 ## Versions
 
-- `github.com/disaster37/go-raft v1.1.0` (pre-fix evidence was collected on v1.0.1)
+- `github.com/disaster37/go-raft v1.1.1` (pre-fix evidence was collected on v1.0.1; the first lifecycle release was v1.1.0)
 - `github.com/hashicorp/raft v1.7.3`
 - `github.com/nats-io/nats-server/v2 v2.11.15` (embedded in the server process)
 - `rancher/k3s:v1.33.6-k3s1` (ephemeral Dagger gate)
@@ -459,11 +462,37 @@ the committed configuration still contained self.
 ### 10.4 Disposition
 
 - The downstream signal fix is kept; it is required and independently tested.
-- Direct 3→1 with a removed leader is now **supported and passing** with
-  go-raft v1.1.0. The harness assertion was never relaxed: exact member IDs,
+- Direct 3→1 with a removed leader is **supported and passing** with
+  go-raft v1.1.1. The harness assertion was never relaxed: exact member IDs,
   unchanged cluster identity, no survivor restart/recovery marker, retained
   data, and drain markers for every removed Pod.
-- The upstream fix transfers leadership to a desired survivor and commits the
-  removal from the survivor. The old `IsRemoved`/uncommitted-`GetConfiguration`
-  wait is replaced by the committed-absence proof, so no downstream workaround
-  is introduced or needed.
+- The upstream fixes transfer leadership to a desired survivor, commit the
+  removal from the survivor, and catch a lagging removed follower up with the
+  missing entry suffix. The old `IsRemoved`/uncommitted-`GetConfiguration` wait
+  is replaced by the committed-absence proof, so no downstream workaround is
+  introduced or needed.
+
+## 11. v1.1.1 addendum: the lagging-follower observation gap
+
+The v1.1.0 canonical gate still failed one case: a removed follower whose log
+had not yet received the removal entry could not advance its commit index from
+the leader's zero-entry final notification, so it waited out the drain budget
+and exited with `drain: wait for self removal: context deadline exceeded`
+(section 10.1). That was upstream issue #7, not a remaining leader-handoff
+defect.
+
+`go-raft v1.1.1` fixes it in `notifyRemovalCommit`: when the target's
+`AppendEntriesResponse.LastLog < removalIndex`, the leader sends one bounded
+catch-up `AppendEntries` with the missing entries from its own retained log
+(maximum 1024), the leader's real `PrevLogTerm`, and its `LeaderCommitIndex`.
+The removed follower then applies the removal and proves committed absence
+before the drain deadline. A compacted prefix, a rejected catch-up, or a gap
+above 1024 entries returns `ErrRemovalTargetNotCaughtUp` immediately; the
+removal stays committed and the target is a dead-node case for desired-aware
+reaping. Optional metrics `raft_removal_catchup_sent_total` and
+`raft_removal_target_not_caught_up_total` are registered automatically by the
+`observ.PrometheusMetrics` already wired in `internal/server`.
+
+The E2E assertion is unchanged and remains strict: every removed Pod must log
+`raft drain completed`. Section 10.1 is therefore a historical v1.1.0 result,
+not the current contract.

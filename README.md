@@ -760,7 +760,7 @@ loop only adds peers whose pod DNS resolves. Multi-replica deployments never
 take this path; a genuine quorum loss with `replicas > 1` still requires
 `--raft-recovery-mode`.
 
-Direct multi-ordinal shrink (3→1, 5→1) is supported with `go-raft v1.1.0`:
+Direct multi-ordinal shrink (3→1, 5→1) is supported with `go-raft v1.1.1`:
 every removed ordinal is undesired, the live desired leader commits each
 removal one at a time, and a removed leader first transfers leadership to a
 healthy desired survivor. Each draining pod is observation-only and exits with

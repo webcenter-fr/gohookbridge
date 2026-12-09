@@ -183,7 +183,7 @@ implementation:
    so the current desired leader commits each removal one at a time. A leader
    that becomes undesired mid-drain transfers to a healthy desired survivor
    instead of removing itself, and the departing process only observes its own
-   committed absence (`go-raft v1.1.0`); it never mutates membership. The
+   committed absence (`go-raft v1.1.1`); it never mutates membership. The
    survivor keeps its UID, the cluster identity, and the replicated data, so a
    healthy direct 3→1 needs no recovery restart. Single-node recovery remains
    only for *pre-existing* quorum loss: when the survivor cannot reach a leader

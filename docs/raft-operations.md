@@ -171,7 +171,11 @@ leader that becomes undesired mid-drain transfers to a healthy desired survivor,
 and `ShutdownScaleDown` requires committed absence (`Node.CommittedConfiguration`,
 `Node.RemoveServerAt`, `Node.TransferLeadershipTo`). The previous
 `GetConfiguration()`-based `IsRemoved()` wait is replaced by that committed proof.
-No downstream workaround is added or needed here.
+`go-raft v1.1.1` (upstream issue #7) closes the remaining observation gap: the
+final commit notification catches a lagging removed follower up with the missing
+entry suffix before it proves absence, so the drain no longer times out on a
+follower that had simply not yet replicated the removal. No downstream
+workaround is added or needed here.
 
 No downstream preStop membership controller, larger grace, fixed sleep, or
 retry is added to hide the race.
@@ -290,13 +294,18 @@ with a drain timeout; the leader continues reconciling the committed removal.
 That is a bounded failure, not a reason to fall back to self-removal or a
 downstream recovery restart.
 
-A removed follower whose log has not yet received the removal entry cannot
-advance its commit index from the leader's final notification, so its drain can
-hit that bounded timeout. It still performs no membership operation, exits
-within the grace budget, and the desired survivor keeps the committed
-configuration. This is a timing window in the removed follower's observation,
-not a reason for the survivor to recover or for the cluster to lose the
-shrink.
+A removed follower whose log has not yet received the removal entry is caught
+up by the leader's final notification (`go-raft v1.1.1`, upstream issue #7).
+When the target reports `LastLog < removalIndex`, the leader sends one bounded
+`AppendEntries` carrying the missing suffix from its own retained log (at most
+1024 entries) with the real `PrevLogTerm` and its `LeaderCommitIndex`, so the
+departing process can still prove its own committed absence and log
+`raft drain completed` well inside the drain budget. A compacted prefix, a
+rejected catch-up, or a gap above 1024 entries returns
+`ErrRemovalTargetNotCaughtUp` immediately; the removal stays committed and the
+target becomes a dead-node case for desired-aware reaping. The leader never
+spins until the drain deadline, and the departing node still performs no
+membership operation.
 
 Not normal lifecycle operations (recovery only, explicit approval required):
 
@@ -339,13 +348,16 @@ committed proof.
 `GET /api/raft/metrics` (internal listener, `global:read`) serves the per-server
 Prometheus registry, including the upstream Raft lifecycle metrics plus
 `gohookbridge_raft_identity_info` and
-`gohookbridge_raft_cluster_identity_changes_total`. go-raft v1.1.0 also exports
+`gohookbridge_raft_cluster_identity_changes_total`. go-raft v1.1.1 also exports
 `raft_committed_configuration_available`,
 `raft_committed_configuration_scan_errors_total`,
 `raft_desired_reaper_threshold_seconds`,
-`raft_desired_reaper_skipped_total{reason}`, and
-`raft_desired_reaper_removals_total`. Neither route is mounted on the public
-webhook listener.
+`raft_desired_reaper_skipped_total{reason}`,
+`raft_desired_reaper_removals_total`, `raft_removal_catchup_sent_total`, and
+`raft_removal_target_not_caught_up_total`. The last two require no downstream
+wiring: `internal/server` already registers go-raft's
+`observ.PrometheusMetrics`, which implements `RemovalCatchUpMetricsCollector`.
+Neither route is mounted on the public webhook listener.
 
 The admin UI page `/admin/raft` refreshes this snapshot every 15 seconds.
 
@@ -435,13 +447,15 @@ The same real-cluster gate proves the two independent regressions:
   container in place, keeps the Pod UID and exact membership, and preserves the
   cluster identity.
 
-With `go-raft v1.1.0`, every removed Pod still logs the drain entry and exit
-lines, and the drain completes with committed absence. Direct 3→1 no longer
-depends on a recovery restart: a removed leader transfers to the desired
-survivor, the survivor commits both removals, and the surviving Pod keeps its
-UID, the cluster identity, and the replicated data. The canonical lifecycle
-gate asserts that direct path as its primary case plus the stepwise path, cold
-start, and container restart.
+With `go-raft v1.1.1`, every removed Pod logs the drain entry and exit lines,
+and the drain completes with committed absence even when the follower had not
+yet replicated the removal entry: the leader's bounded catch-up delivers the
+missing suffix before the observation deadline. Direct 3→1 does not depend on a
+recovery restart: a removed leader transfers to the desired survivor, the
+survivor commits both removals, and the surviving Pod keeps its UID, the cluster
+identity, and the replicated data. The canonical lifecycle gate asserts that
+direct path as its primary case plus the stepwise path, cold start, and
+container restart.
 
 ### Admission guard audit and compliance
 
