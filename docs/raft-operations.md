@@ -78,15 +78,39 @@ grace and must satisfy `preStopWait >= drainBudgetOfHigherOrdinal + 10s`
 70s drain budget; the wait is never recomputed as zero for it.
 
 An ordinary restart transfers leadership best-effort and keeps the voter set
-unchanged. A scale-down waits for the committed removal and persists a
-`removed.json` tombstone; a retained PVC then rejoins cleanly.
+unchanged. A scale-down is observation-only: the draining ordinal never removes
+itself, a desired leader commits the removal, and the drain returns
+`scale-down` only after its own retained log proves committed absence. It then
+persists a `removed.json` tombstone; a retained PVC rejoins cleanly.
 
-### Healthy shrink versus induced recovery (D8: the process-exit race is fixed)
+### Managed dead-server reaping
+
+`CleanupDeadServers` stays enabled for `DesiredPeers` deployments (go-raft
+v1.1.0 behaviour change). Reaping is desired-aware, committed,
+highest-ordinal-only, and one-at-a-time: only a committed server that is absent
+from the live desired set and has had no contact for the threshold can be
+removed. A desired pod that is temporarily unreachable is therefore never
+reaped, and a failed desired read skips reaping.
+
+The no-contact threshold is
+`--raft-desired-peer-reap-after` / `server.raft.desiredPeerReapAfterSeconds`
+(seconds in Helm). `0` derives `2 × terminationGracePeriodSeconds` — 120s at
+the default 60s grace — and is the default. Positive values below `2 ×` grace
+are rejected by the server and by the chart render. This chart does not expose
+a disable switch; a deployment that must never reap dead peers needs a custom
+go-raft embedding with `autopilot.cleanup_dead_servers: false`. Reaping is a
+steady-state repair, not part of a desired scale-down: scaling 3→1 already
+removes both undesired ordinals through committed reconciliation.
+
+### Healthy shrink versus induced recovery
 
 A healthy scale-down does not restart a surviving Ready Pod and does not trigger
-single-node recovery. Exactly one authorized recovery restart is expected only
-in the explicitly induced quorum-loss test and in the documented
-`spec.replicas == 1` collapse.
+single-node recovery. Direct 3→1 is a supported commit path: the desired leader
+removes the undesired ordinals one at a time, a removed leader first transfers
+to a healthy desired survivor, and each departing process returns only after its
+own log proves the removal committed. A recovery restart is expected only after
+genuine pre-existing quorum loss (or the documented `spec.replicas == 1`
+collapse), never after a healthy desired shrink.
 
 **Single process-wide signal owner.** `internal/server.Server.Run` owns
 `SIGTERM` and `SIGINT` through one `signal.NotifyContext`. After the handler
@@ -100,8 +124,8 @@ re-enters the same owner; the single-node recovery watcher depends on that
 path. Windows has no `SIGTERM`; `terminateSelf()` keeps its documented
 `os.Exit(1)` exception and relies on the container restart.
 
-The earlier D8 experiment (60s and 120s grace, three repetitions each) found the
-opposite behaviour:
+The pre-v1.1.0 D8 experiment (60s and 120s grace, three repetitions each) found
+the process-exit race below:
 
 - **Direct 3→1: 3/3 failed.** Both removed Pods were gone ~5ms after SIGTERM,
   the survivor stayed leaderless for the full 60s
@@ -141,13 +165,13 @@ lifecycle test now asserts both assertions at once:
   `raft drain completed` is missing. This is what turns a termination race into
   a direct test failure instead of a 60-second recovery restart.
 
-The upstream `GetConfiguration()`-based `IsRemoved()` and removed-checker remain
-a code-level hazard (`go-raft@v1.0.1 node.go:968-979`,
-`node_membership.go:376-393`, `node_shutdown.go:100-113`; hashicorp/raft
-documents `GetConfiguration` as possibly uncommitted). They are documented in
-`.opencode/plans/upstream-go-raft-drain-defect.md`; no downstream workaround is
-added here. The D8 experiment is re-run after the signal fix to see whether the
-hazard becomes observable.
+`go-raft v1.1.0` fixes the remaining direct-shrink defect (upstream issue #4):
+the bundled library no longer lets a draining undesired node remove itself, a
+leader that becomes undesired mid-drain transfers to a healthy desired survivor,
+and `ShutdownScaleDown` requires committed absence (`Node.CommittedConfiguration`,
+`Node.RemoveServerAt`, `Node.TransferLeadershipTo`). The previous
+`GetConfiguration()`-based `IsRemoved()` wait is replaced by that committed proof.
+No downstream workaround is added or needed here.
 
 No downstream preStop membership controller, larger grace, fixed sleep, or
 retry is added to hide the race.
@@ -254,12 +278,17 @@ StatefulSet, and no active manual rotation.
 
 Supported normal operations: fresh bootstrap, ordered rolling restart, crash
 recreation, empty follower/ordinal-0 PVC replacement while quorum survives,
-replicas-only stepwise scale-up/down, retained-PVC rejoin, and three-phase TLS
-rotation. Multi-ordinal shrink with a removed leader (direct 3→1/5→1) is
-**unsupported** under the D8-selected H2 contract until an upstream
-leader-self-removal fix is consumed. Stepwise 3→2→1 with ordinal 0 leading is
-the supported boundary; it converged 3/3 in the post-fix 120s experiment, but is
-not claimed while the direct case keeps the canonical gate red.
+replicas-only scale-up/down (including direct multi-ordinal shrink such as 3→1
+and 5→1, with or without a removed leader), retained-PVC rejoin, and three-phase
+TLS rotation. Direct 3→1 is the primary scale-down case exercised by the
+canonical lifecycle gate; stepwise 3→2→1 is an additional case. Both rely on
+committed removals performed by the live desired leader.
+
+A removed ordinal's drain never mutates membership. If the desired leader
+cannot commit the removal before the drain budget expires, the process exits
+with a drain timeout; the leader continues reconciling the committed removal.
+That is a bounded failure, not a reason to fall back to self-removal or a
+downstream recovery restart.
 
 Not normal lifecycle operations (recovery only, explicit approval required):
 
@@ -295,14 +324,20 @@ is `get_configuration`; `committed_config.source` is `log_store` and its
 `commit_index`. When that entry has been compacted into a snapshot,
 `committed_config.available` is `false` with an `error`; the endpoint never
 substitutes the latest configuration for a committed one. `self_present` in
-each view is the allowlisted signal used to tell whether a draining pod
-observed its own removal before that removal committed.
+the committed view is the allowlisted signal used to tell whether a draining
+pod has observed its own committed removal; `drain.removed` reports the same
+committed proof.
 
 `GET /api/raft/metrics` (internal listener, `global:read`) serves the per-server
 Prometheus registry, including the upstream Raft lifecycle metrics plus
 `gohookbridge_raft_identity_info` and
-`gohookbridge_raft_cluster_identity_changes_total`. Neither route is mounted on
-the public webhook listener.
+`gohookbridge_raft_cluster_identity_changes_total`. go-raft v1.1.0 also exports
+`raft_committed_configuration_available`,
+`raft_committed_configuration_scan_errors_total`,
+`raft_desired_reaper_threshold_seconds`,
+`raft_desired_reaper_skipped_total{reason}`, and
+`raft_desired_reaper_removals_total`. Neither route is mounted on the public
+webhook listener.
 
 The admin UI page `/admin/raft` refreshes this snapshot every 15 seconds.
 
@@ -342,13 +377,9 @@ The admin UI page `/admin/raft` refreshes this snapshot every 15 seconds.
   # H4 partial serialization only; the metric exists but is only exercised
   # when D8 selects H4 and the wait is enabled.
   expr: increase(gohookbridge_raft_prestop_wait_expired_total[5m]) > 0
-- alert: RaftMultiOrdinalShrinkUnsupported
-  # H5 contract only. Pending D8: this metric is not emitted until H5 is
-  # selected.
-  expr: increase(gohookbridge_raft_multi_ordinal_shrink_total[5m]) > 0
 ```
 
-### D8 discriminating experiment (run; H2 selected)
+### D8 discriminating experiment (historical; direct 3→1 is now supported)
 
 The harness ran three times at each grace value. See the result table below.
 It remains runnable for re-validation:
@@ -380,13 +411,12 @@ every log-capture error.
 | 120s | 3/3 | 3/3 | 3→4, 5→6, 7→8 | 30→34, 40→44, 53→58 | `H1-exit-before-commit-or-drain-timeout` ×3 (leader: 2) |
 
 The identical failure at both budgets eliminated H1-as-grace-too-short and led
-to the downstream SIGTERM race diagnosis. The post-fix re-run at 120s (see the
-"Healthy shrink" section) is different: the drain now runs, and direct 3→1
-classifies as `H2-leader-self-removal` in 3/3 repetitions. The stepwise 3→2→1
-steps converged 3/3, but the printed classifier is secondary to the pre-opened
-stream/probe evidence because the survivor's historical recovery log can still
-be read as this shrink's recovery; the raw drain markers and configuration
-samples are the record.
+to the downstream SIGTERM race diagnosis. The post-signal-fix re-run at 120s
+made the drain run on every removed Pod and exposed the remaining upstream
+leader-handoff defect: direct 3→1 classified as `H2-leader-self-removal` in 3/3
+repetitions. That is the defect fixed by `go-raft v1.1.0` (upstream issue #4).
+The table above is retained only as the pre-fix evidence; it is not the current
+contract. The stepwise 3→2→1 steps converged 3/3 in the same run.
 
 The same real-cluster gate proves the two independent regressions:
 
@@ -397,13 +427,13 @@ The same real-cluster gate proves the two independent regressions:
   container in place, keeps the Pod UID and exact membership, and preserves the
   cluster identity.
 
-The lifecycle gate no longer fails on the SIGTERM race: every removed Pod now
-logs the drain entry and exit lines. Direct 3→1 with a removed leader still
-fails, on a distinct upstream leader-handoff defect described in
-`.opencode/plans/upstream-go-raft-drain-defect.md` (the removed follower becomes
-leader after the removed leader exits but its membership loop is disabled while
-draining, so it cannot remove itself). The gate stays red on that path; cold
-start and plain container restarts pass.
+With `go-raft v1.1.0`, every removed Pod still logs the drain entry and exit
+lines, and the drain completes with committed absence. Direct 3→1 no longer
+depends on a recovery restart: a removed leader transfers to the desired
+survivor, the survivor commits both removals, and the surviving Pod keeps its
+UID, the cluster identity, and the replicated data. The canonical lifecycle
+gate asserts that direct path as its primary case plus the stepwise path, cold
+start, and container restart.
 
 ### Admission guard audit and compliance
 

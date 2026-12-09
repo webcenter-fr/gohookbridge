@@ -385,22 +385,25 @@ fencing, and single-replica recovery are provided by
   optional `--raft-prestop-wait-timeout=100s` (H4, disabled by default) adds a
   bounded wait for higher-ordinal Pod objects before the signal; it is partial
   serialization, not a membership guarantee. Ordinary restarts keep the voter
-  set; scale-down waits for committed removal and persists a tombstone. There is
-  no `LeaveCluster` fallback. Direct multi-ordinal shrink is unsupported under
-  the D8-observed exit-before-commit contract (a removed pod exits before its
-  removal commits — an upstream `go-raft` drain defect that also reproduces on
-  the 2→1 stepwise step with no leader removed); use stepwise shrink with
-  ordinal 0 retaining leadership until an upstream fix is consumed.
+  set; scale-down is observation-only and waits for the desired leader's
+  committed removal before persisting a tombstone (`go-raft v1.1.0`). There is
+  no `LeaveCluster` or self-removal fallback. Direct multi-ordinal shrink
+  (3→1, 5→1) is supported — a removed leader transfers to a desired survivor —
+  and is the primary lifecycle-gate case; stepwise 3→2→1 is an additional case.
+  Managed dead-server reaping is desired-aware and committed, with a no-contact
+  threshold of `--raft-desired-peer-reap-after` (0 = `2 ×` grace; values below
+  that are rejected), so a temporarily unreachable desired pod is never reaped.
 - **Single-replica recovery and generation fencing** (`internal/server/k8s.go`,
-  `internal/repository/raft.go`) — when the StatefulSet is
-  scaled to 1, the leaderless survivor waits `--raft-leader-wait-timeout`,
-  confirms `spec.replicas == 1` through the K8s API (RBAC-scoped `get`),
-  restarts itself, and forces a single-voter configuration with
-  `raft.RecoverCluster` (FSM preserved). Recoveries bump a generation in the
-  raft CA Secret; returning nodes with an older generation clear their stale
-  Raft state and rejoin. The join loop skips peers whose pod FQDN does not
-  resolve. `replicas > 1` never triggers recovery; manual quorum loss still
-  uses `--raft-recovery-mode`.
+  `internal/repository/raft.go`) — this path is reserved for *pre-existing*
+  quorum loss, never a healthy desired scale-down (which commits its removals
+  from the live leader). Only a leaderless survivor that confirms
+  `spec.replicas == 1` through the K8s API (RBAC-scoped `get`) for
+  `--raft-leader-wait-timeout` restarts itself and forces a single-voter
+  configuration with `raft.RecoverCluster` (FSM preserved). Recoveries bump a
+  generation in the raft CA Secret; returning nodes with an older generation
+  clear their stale Raft state and rejoin. The join loop skips peers whose pod
+  FQDN does not resolve. `replicas > 1` never triggers recovery; manual quorum
+  loss still uses `--raft-recovery-mode`.
 
 New server flags (all optional; single-node local dev needs none):
 
@@ -432,6 +435,7 @@ New server flags (all optional; single-node local dev needs none):
 | `--raft-tls-reload-poll-interval` | `5s` | manual PEM hot-reload poll |
 | `--raft-termination-grace-period` | `60s` | total grace; ≥15s, reserves 10s cleanup |
 | `--raft-prestop-wait-timeout` | `0s` | bounded preStop wait; only `0s` or `100s` (100s requires 180s grace) |
+| `--raft-desired-peer-reap-after` | `0s` | dead non-desired voter no-contact threshold; `0` = `2 × grace`, positive values must be ≥ `2 × grace` |
 
 ### Adding a new CLI flag
 

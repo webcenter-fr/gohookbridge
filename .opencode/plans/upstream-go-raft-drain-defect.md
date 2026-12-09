@@ -1,14 +1,19 @@
-# go-raft drain defect: NATS SIGTERM race fixed; direct 3→1 exposes leader-self-removal ordering
+# go-raft drain defect: NATS SIGTERM race and leader-self-removal ordering
 
-**Status:** the downstream SIGTERM race is fixed (`NoSigs: true`, single signal
-owner in `Server.Run`). The canonical lifecycle gate is still red on direct 3→1
-with a removed leader, now for a distinct upstream leader-handoff defect (H2);
-the `IsRemoved`/uncommitted-`GetConfiguration` hazard remains latent and is
-still documented below. No downstream workaround is added.
+**Status: resolved upstream in `github.com/disaster37/go-raft v1.1.0`.** The
+downstream SIGTERM race was fixed here first (`NoSigs: true`, single signal
+owner in `Server.Run`). The remaining direct 3→1 leader-handoff defect (H2) and
+the `IsRemoved`/uncommitted-`GetConfiguration` hazard were fixed in go-raft
+v1.1.0 (upstream issue #4): a draining undesired node never removes itself, a
+leader that becomes undesired mid-drain transfers to a desired survivor, and
+`ShutdownScaleDown` requires committed absence via
+`Node.CommittedConfiguration`/`Node.RemoveServerAt`. This branch now consumes
+v1.1.0; direct 3→1 is the primary lifecycle-gate assertion. The sections below
+are retained as the pre-fix evidence. No downstream workaround remains.
 
 ## Versions
 
-- `github.com/disaster37/go-raft v1.0.1`
+- `github.com/disaster37/go-raft v1.1.0` (pre-fix evidence was collected on v1.0.1)
 - `github.com/hashicorp/raft v1.7.3`
 - `github.com/nats-io/nats-server/v2 v2.11.15` (embedded in the server process)
 - `rancher/k3s:v1.33.6-k3s1` (ephemeral Dagger gate)
@@ -454,9 +459,11 @@ the committed configuration still contained self.
 ### 10.4 Disposition
 
 - The downstream signal fix is kept; it is required and independently tested.
-- Direct 3→1 with a removed leader remains **failing** in the canonical gate.
-  The harness assertion is not relaxed and no retry is added.
-- No downstream workaround is introduced for the H2 or `IsRemoved` upstream
-  defects in this cycle. The upstream fix should let a draining node that becomes
-  leader remove itself, or transfer leadership to a desired survivor before the
-  leader removes itself.
+- Direct 3→1 with a removed leader is now **supported and passing** with
+  go-raft v1.1.0. The harness assertion was never relaxed: exact member IDs,
+  unchanged cluster identity, no survivor restart/recovery marker, retained
+  data, and drain markers for every removed Pod.
+- The upstream fix transfers leadership to a desired survivor and commits the
+  removal from the survivor. The old `IsRemoved`/uncommitted-`GetConfiguration`
+  wait is replaced by the committed-absence proof, so no downstream workaround
+  is introduced or needed.

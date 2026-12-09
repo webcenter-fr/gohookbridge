@@ -499,6 +499,7 @@ Secrets.
 - The Raft data directory (`--raft-dir`) contains all configuration including secrets — protect with filesystem permissions (`0700`)
 - In multi-node clusters, always set the full StatefulSet discovery tuple (`--raft-statefulset-name` / `--raft-headless-service` / `--raft-namespace`); live `spec.replicas` is authoritative. Static `--raft-peers` is only for non-StatefulSet deployments and is rejected together with StatefulSet discovery.
 - The CA Secret (`--raft-tls-ca-secret`) contains the internal CA private key — restrict access with RBAC and do not export it
+- Managed dead-server reaping never removes a desired member and never acts on an unavailable/unknown desired read. The no-contact threshold is `--raft-desired-peer-reap-after` (0 = `2 × termination_grace_period`); values below `2 ×` grace are rejected, so a recent watch/API hiccup cannot shorten the safety window.
 
 ## NATS Cluster Security
 
