@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/disaster37/go-auth v1.0.0
-	github.com/disaster37/go-raft v1.1.0
+	github.com/disaster37/go-raft v1.1.1
 	github.com/disaster37/go-secguard v1.0.0
 	github.com/go-chi/chi/v5 v5.3.0
 	github.com/go-playground/validator/v10 v10.26.0
