@@ -256,7 +256,11 @@ func HandleWebhookPost(broker *nats.Broker, svc *service.Service, banTracker *se
 			"version":  strings.TrimSpace(string(Version)),
 			"event_id": eventID,
 		}
-		_ = json.NewEncoder(w).Encode(resp)
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			// The 202 is already committed; a failed body write only means
+			// the webhook client is gone.
+			fmt.Fprintf(os.Stderr, "WARNING: encode webhook response: %v\n", err)
+		}
 		fmt.Fprintf(os.Stdout, "%s Published %s%s on channel %s\n",
 			now.Format(timeFormat),
 			middleware.GetReqID(r.Context()),
@@ -330,7 +334,11 @@ func HandleTestPayloadSend(broker *nats.Broker, svc *service.Service) http.Handl
 			"channel": channel,
 			"message": "test payload sent",
 		}
-		_ = json.NewEncoder(w).Encode(resp)
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			// The 202 is already committed; a failed body write only means
+			// the webhook client is gone.
+			fmt.Fprintf(os.Stderr, "WARNING: encode test-payload response: %v\n", err)
+		}
 		fmt.Fprintf(os.Stdout, "%s Test payload sent on channel %s\n",
 			now.Format(timeFormat), channel)
 	}
@@ -381,14 +389,23 @@ func HandleEventReplay(broker *nats.Broker, svc *service.Service) http.HandlerFu
 			"bodyB":     base64.StdEncoding.EncodeToString(encryptedBody),
 			"x-replay":  "true",
 		}
-		reencoded, _ := json.Marshal(payload)
+		reencoded, err := json.Marshal(payload)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
 		if err := broker.Publish(channel, reencoded); err != nil {
 			writeError(w, http.StatusBadGateway, "publish failed")
 			return
 		}
 
 		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "replayed", "event_id": eventID})
+		if err := json.NewEncoder(w).Encode(map[string]string{"status": "replayed", "event_id": eventID}); err != nil {
+			// The 202 is already committed; a failed body write only means
+			// the API client is gone.
+			fmt.Fprintf(os.Stderr, "WARNING: encode replay response: %v\n", err)
+		}
 	}
 }
 

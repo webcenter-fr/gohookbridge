@@ -34,13 +34,15 @@ func newOIDCIssuer(t *testing.T) *httptest.Server {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]string{
+			if err := json.NewEncoder(w).Encode(map[string]string{
 				"issuer":                 srv.URL,
 				"authorization_endpoint": srv.URL + "/auth",
 				"token_endpoint":         srv.URL + "/token",
 				"userinfo_endpoint":      srv.URL + "/userinfo",
 				"jwks_uri":               srv.URL + "/keys",
-			})
+			}); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
 		case "/keys":
 			oidcSrv.ServeHTTP(w, r)
 		default:

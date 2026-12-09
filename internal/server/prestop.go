@@ -125,7 +125,11 @@ func podOrdinal(name string) (int, error) {
 // markPreStopExpired records the non-sensitive expiry marker and returns the
 // error unchanged. The marker is consumed by the server's drain path.
 func markPreStopExpired(err error) error {
-	if writeErr := os.WriteFile(preStopExpiryMarker, []byte(time.Now().UTC().Format(time.RFC3339Nano)), 0o600); writeErr != nil {
+	// The fixed path is the documented contract with the server's drain path
+	// (consumePreStopExpiryMarker): inside the container /tmp is the pod's
+	// private tmpfs, the content is only a timestamp, and the permissions are
+	// 0o600. A random CreateTemp name would break the inter-process handoff.
+	if writeErr := os.WriteFile(preStopExpiryMarker, []byte(time.Now().UTC().Format(time.RFC3339Nano)), 0o600); writeErr != nil { //nolint:gosec // G303: fixed documented marker path, not a shared-host temp file.
 		return fmt.Errorf("%w (also failed to write preStop expiry marker: %w)", err, writeErr)
 	}
 	return err
