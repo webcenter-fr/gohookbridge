@@ -246,7 +246,8 @@ func NewServer(c *cli.Context) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRaftTimings(terminationGrace, preStopWait, c.Duration("raft-tls-validity"), c.Duration("raft-tls-safety-margin"),
+	if err := validateRaftTimings(terminationGrace, preStopWait, c.Duration("raft-desired-peer-reap-after"),
+		c.Duration("raft-tls-validity"), c.Duration("raft-tls-safety-margin"),
 		c.Duration("raft-tls-ca-validity"), c.Duration("raft-tls-rotation-period"),
 		c.Duration("raft-tls-rotation-check-interval"), c.Duration("raft-tls-reload-poll-interval")); err != nil {
 		return nil, err
@@ -371,6 +372,7 @@ func NewServer(c *cli.Context) (*Server, error) {
 		ReplicaCountAuthorizer:   replicaAuthorizerInterface(replicaReader),
 		Clientset:                clientset,
 		AtRest:                   atRestKeeper,
+		DesiredPeerReapAfter:     c.Duration("raft-desired-peer-reap-after"),
 		Metrics:                  raftMetrics,
 	})
 	if err != nil {
@@ -390,7 +392,7 @@ func NewServer(c *cli.Context) (*Server, error) {
 		return nil, fmt.Errorf("wait for raft leader: %w", err)
 	}
 	if replicaReader != nil && strings.HasSuffix(hostname, "-0") {
-		go watchSingleNodeRecovery(startupCtx, replicaReader, rs, leaderWaitTimeout)
+		go watchSingleNodeRecovery(startupCtx, replicaReader, rs, leaderWaitTimeout, terminateSelf)
 	}
 	if err := rs.WaitForCleanState(leaderCtx); err != nil {
 		cancelStartup()
@@ -917,42 +919,85 @@ func applyBootstrapOnce(ctx context.Context, rs *repository.RaftStore, path, nam
 	return nil
 }
 
-// watchSingleNodeRecovery restarts the bootstrap node when the Raft cluster
-// has been leaderless for leaderWaitTimeout while the StatefulSet is scaled to
-// a single replica. A 3-voter cluster whose other two pods were removed cannot
-// elect a leader or commit a membership change; the restart re-enters serve(),
-// which sees spec.replicas == 1 and collapses the configuration to this node
-// via RecoverCluster. The Kubernetes replica count is the authorization: a
-// multi-replica deployment (e.g. two pods temporarily down) never triggers
-// this path.
-func watchSingleNodeRecovery(ctx context.Context, reader *raftk8s.StatefulSetReplicaReader, rs *repository.RaftStore, leaderWaitTimeout time.Duration) {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
+// raftLeaderView is the subset of the Raft store used by the single-node
+// recovery watcher.
+type raftLeaderView interface {
+	IsLeader() bool
+	LeaderAddress() string
+}
 
-	var leaderlessSince time.Time
+// desiredReplicaReader reads the live StatefulSet replica count.
+type desiredReplicaReader interface {
+	DesiredReplicas(ctx context.Context) (int32, error)
+}
+
+const singleNodeRecoveryPollInterval = 5 * time.Second
+
+// singleNodeRecoveryWatcher restarts the bootstrap node only when the Raft
+// cluster has been leaderless for leaderWaitTimeout while the StatefulSet is
+// scaled to exactly one replica. A 3-voter cluster that already lost quorum
+// (for example two pods gone without a committed removal) cannot elect a
+// leader or commit a membership change; the restart re-enters serve(), which
+// sees spec.replicas == 1 and collapses the configuration to this node via
+// RecoverCluster.
+//
+// A healthy desired scale-down (including direct 3->1) never triggers this:
+// the drain transfers leadership to a desired survivor and the committed
+// removals keep a quorum throughout, so the survivor is leader or has a known
+// leader well before the timeout. The Kubernetes replica count remains the
+// only authorization; a multi-replica deployment or a failed read never
+// triggers it.
+type singleNodeRecoveryWatcher struct {
+	reader            desiredReplicaReader
+	raft              raftLeaderView
+	leaderWaitTimeout time.Duration
+	terminate         func()
+	now               func() time.Time
+	leaderlessSince   time.Time
+}
+
+// poll evaluates one observation window and returns true when it terminated
+// the process. A leader or reachable leader resets the leaderless clock.
+func (w *singleNodeRecoveryWatcher) poll(ctx context.Context) bool {
+	if w.raft.IsLeader() || w.raft.LeaderAddress() != "" {
+		w.leaderlessSince = time.Time{}
+		return false
+	}
+	now := w.now()
+	if w.leaderlessSince.IsZero() {
+		w.leaderlessSince = now
+		return false
+	}
+	if now.Sub(w.leaderlessSince) < w.leaderWaitTimeout {
+		return false
+	}
+	replicas, err := w.reader.DesiredReplicas(ctx)
+	if err != nil || replicas != 1 {
+		return false
+	}
+	log.Printf("WARNING: no Raft leader for %s while the StatefulSet has 1 replica; restarting to force single-node recovery", w.leaderWaitTimeout)
+	w.terminate()
+	return true
+}
+
+func watchSingleNodeRecovery(ctx context.Context, reader desiredReplicaReader, raft raftLeaderView, leaderWaitTimeout time.Duration, terminate func()) {
+	watcher := &singleNodeRecoveryWatcher{
+		reader:            reader,
+		raft:              raft,
+		leaderWaitTimeout: leaderWaitTimeout,
+		terminate:         terminate,
+		now:               time.Now,
+	}
+	ticker := time.NewTicker(singleNodeRecoveryPollInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if rs.IsLeader() || rs.LeaderAddress() != "" {
-				leaderlessSince = time.Time{}
-				continue
+			if watcher.poll(ctx) {
+				return
 			}
-			if leaderlessSince.IsZero() {
-				leaderlessSince = time.Now()
-				continue
-			}
-			if time.Since(leaderlessSince) < leaderWaitTimeout {
-				continue
-			}
-			replicas, err := reader.DesiredReplicas(ctx)
-			if err != nil || replicas != 1 {
-				continue
-			}
-			log.Printf("WARNING: no Raft leader for %s while the StatefulSet has 1 replica; restarting to force single-node recovery", leaderWaitTimeout)
-			terminateSelf()
-			return
 		}
 	}
 }

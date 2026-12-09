@@ -34,12 +34,18 @@ func parsePKIMode(raw string) (config.PKIMode, error) {
 // mask a misconfiguration. The application grace period must equal the kubelet
 // grace and cover at least 5 seconds of drain plus 10 seconds of cleanup; a
 // non-zero preStop wait must leave the single supported H4 split intact.
-func validateRaftTimings(grace, preStopWait, leafValidity, safetyMargin, caValidity, rotationPeriod, rotationCheck, reloadPoll time.Duration) error {
+func validateRaftTimings(grace, preStopWait, desiredPeerReapAfter, leafValidity, safetyMargin, caValidity, rotationPeriod, rotationCheck, reloadPoll time.Duration) error {
 	if grace < minTerminationGracePeriod {
 		return fmt.Errorf("--raft-termination-grace-period must be at least %s, got %s", minTerminationGracePeriod, grace)
 	}
 	if _, err := drainBudget(grace, preStopWait); err != nil {
 		return err
+	}
+	if desiredPeerReapAfter < 0 {
+		return fmt.Errorf("--raft-desired-peer-reap-after must be >= 0, got %s", desiredPeerReapAfter)
+	}
+	if desiredPeerReapAfter > 0 && desiredPeerReapAfter < 2*grace {
+		return fmt.Errorf("--raft-desired-peer-reap-after must be at least 2x --raft-termination-grace-period (%s), got %s", 2*grace, desiredPeerReapAfter)
 	}
 	if caValidity <= 0 {
 		return fmt.Errorf("--raft-tls-ca-validity must be positive, got %s", caValidity)

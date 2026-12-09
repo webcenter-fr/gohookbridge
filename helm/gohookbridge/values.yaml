@@ -34,15 +34,21 @@ server:
     # terminationGracePeriodSeconds=180 so the split is 100s wait + 70s drain +
     # 10s cleanup and preStopWait >= drainBudget + 10s.
     preStopWaitTimeoutSeconds: 0
+    # Minimum no-contact age before a dead, non-desired voter is reaped.
+    # 0 derives the go-raft default of 2x terminationGracePeriodSeconds
+    # (120s at the default 60s grace). Positive values below 2x grace fail
+    # the render; a desired pod that is only temporarily unreachable is never
+    # reaped because reaping only targets committed, non-desired servers.
+    desiredPeerReapAfterSeconds: 0
     # Restrict the namespace-wide Secret create grant to the exact managed
     # bootstrap Secret through a per-release ValidatingAdmissionPolicy and
     # binding. Disabling this is not production-supported.
     secretCreateGuard:
       enabled: true
     # Clear stale Raft state and bootstrap a fresh cluster. Manual
-    # quorum-loss recovery only; leave false for steady state. An explicit
-    # scale-down to one replica is recovered automatically (RecoverCluster,
-    # keyed off the StatefulSet's spec.replicas) and does not need this.
+    # quorum-loss recovery only; leave false for steady state. A healthy
+    # desired scale-down (including direct 3->1) commits the removals and
+    # does not need this; recovery remains for pre-existing quorum loss.
     recoveryMode: false
     tls:
       # mTLS for the Raft transport, NATS cluster routes, and leader forwarding.

@@ -148,8 +148,17 @@ spec:
         {{- if .Values.server.raft.recoveryMode }}
         - --raft-recovery-mode
         {{- end }}
+        {{- $grace := int (.Values.server.terminationGracePeriodSeconds | default 60) }}
+        {{- $reapAfter := int (.Values.server.raft.desiredPeerReapAfterSeconds | default 0) }}
+        {{- if and (gt $reapAfter 0) (lt $reapAfter (mul 2 $grace)) }}
+        {{- fail (printf "server.raft.desiredPeerReapAfterSeconds (%ds) must be at least 2x server.terminationGracePeriodSeconds (%ds)" $reapAfter $grace) }}
+        {{- end }}
+        {{- if gt $reapAfter 0 }}
+        - --raft-desired-peer-reap-after
+        - {{ printf "%ds" $reapAfter | quote }}
+        {{- end }}
         - --raft-termination-grace-period
-        - {{ printf "%ds" (int .Values.server.terminationGracePeriodSeconds) | quote }}
+        - {{ printf "%ds" $grace | quote }}
         {{- if gt (int .Values.server.raft.preStopWaitTimeoutSeconds) 0 }}
         - --raft-prestop-wait-timeout
         - {{ printf "%ds" (int .Values.server.raft.preStopWaitTimeoutSeconds) | quote }}

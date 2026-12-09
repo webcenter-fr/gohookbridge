@@ -391,6 +391,49 @@ func TestRaftPreStopBudgetRendering(t *testing.T) {
 	}
 }
 
+// TestRaftDesiredPeerReapAfterRendering asserts the managed dead-server reap
+// threshold is rendered explicitly only when set, and that the chart rejects a
+// value below 2x the termination grace period (the go-raft minimum).
+func TestRaftDesiredPeerReapAfterRendering(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("the helm binary is not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	assert.NilError(t, err)
+	chartPath := filepath.Join(repoRoot, "helm", "gohookbridge")
+
+	defaults := renderObjects(t, chartPath)
+	defaultSts := findObject(t, defaults, "StatefulSet", "gohookbridge-gohookbridge-server")
+	defaultArgs := stringSlice(t, serverContainer(t, defaultSts)["args"])
+	assert.Assert(t, !hasArg(defaultArgs, "--raft-desired-peer-reap-after"),
+		"zero must leave the go-raft default (2x grace) implicit")
+
+	explicit := renderObjects(t, chartPath, "--set", "server.raft.desiredPeerReapAfterSeconds=120")
+	sts := findObject(t, explicit, "StatefulSet", "gohookbridge-gohookbridge-server")
+	args := stringSlice(t, serverContainer(t, sts)["args"])
+	assert.Equal(t, argValue(args, "--raft-desired-peer-reap-after"), "120s")
+
+	_, stderr, err := runHelmTemplateOut(t, chartPath,
+		"--set", "server.terminationGracePeriodSeconds=15",
+		"--set", "server.raft.desiredPeerReapAfterSeconds=30")
+	assert.NilError(t, err, "a value at twice the custom grace must render:\n%s", stderr)
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "below twice the default grace", args: []string{"--set", "server.raft.desiredPeerReapAfterSeconds=119"}},
+		{name: "below twice a custom grace", args: []string{"--set", "server.terminationGracePeriodSeconds=15", "--set", "server.raft.desiredPeerReapAfterSeconds=29"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, stderr, err := runHelmTemplateOut(t, chartPath, tc.args...)
+			assert.Assert(t, err != nil, "render must fail:\n%s", stderr)
+			assert.Assert(t, strings.Contains(stderr, "desiredPeerReapAfterSeconds") && strings.Contains(stderr, "at least 2x"),
+				"stderr must explain the threshold:\n%s", stderr)
+		})
+	}
+}
+
 // TestServerStatefulSetSelectorLocked asserts the StatefulSet selector is
 // exactly the pre-existing {name, component} pair. The selector is immutable
 // on upgrade (Kubernetes rejects any change), and the preStop helper's pod

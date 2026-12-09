@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -160,6 +161,37 @@ func TestNormalizeAndValidateRaftConfig(t *testing.T) {
 		cfg.TerminationGracePeriod = 5 * time.Second
 		assert.ErrorContains(t, normalizeAndValidateRaftConfig(&cfg), "at least 15s")
 	})
+
+	t.Run("desired peer reap threshold below twice the grace is rejected", func(t *testing.T) {
+		cfg := validLifecycleConfig(t)
+		cfg.DesiredPeerReapAfter = 119 * time.Second
+		assert.ErrorContains(t, normalizeAndValidateRaftConfig(&cfg), "at least 2x the termination grace period (2m0s)")
+	})
+
+	t.Run("desired peer reap threshold of zero derives the library default", func(t *testing.T) {
+		cfg := validLifecycleConfig(t)
+		cfg.DesiredPeerReapAfter = 0
+		assert.NilError(t, normalizeAndValidateRaftConfig(&cfg))
+	})
+
+	t.Run("desired peer reap threshold at twice the grace is accepted", func(t *testing.T) {
+		cfg := validLifecycleConfig(t)
+		cfg.DesiredPeerReapAfter = 2 * cfg.TerminationGracePeriod
+		assert.NilError(t, normalizeAndValidateRaftConfig(&cfg))
+	})
+
+	t.Run("negative desired peer reap threshold is rejected", func(t *testing.T) {
+		cfg := validLifecycleConfig(t)
+		cfg.DesiredPeerReapAfter = -time.Second
+		assert.ErrorContains(t, normalizeAndValidateRaftConfig(&cfg), "must be >= 0")
+	})
+
+	t.Run("unset grace uses the library 60s default for the reap minimum", func(t *testing.T) {
+		cfg := validLifecycleConfig(t)
+		cfg.TerminationGracePeriod = 0
+		cfg.DesiredPeerReapAfter = 119 * time.Second
+		assert.ErrorContains(t, normalizeAndValidateRaftConfig(&cfg), "at least 2x the termination grace period (2m0s)")
+	})
 }
 
 func TestBuildManagedBootstrapProvider(t *testing.T) {
@@ -235,4 +267,49 @@ func TestDrainForShutdownRestartKeepsMembership(t *testing.T) {
 	assert.Assert(t, draining)
 	assert.Equal(t, drainMode, "restart")
 	assert.Equal(t, drainErr, "")
+}
+
+// TestDrainForShutdownDesiredReadFailureIsObservationOnly proves the wrapper
+// never attempts a membership operation after a drain error: an unknown
+// desired set must leave the voter configuration byte-for-byte unchanged.
+func TestDrainForShutdownDesiredReadFailureIsObservationOnly(t *testing.T) {
+	dir := t.TempDir()
+	listener := testutil.FreeListener(t)
+	addr := testutil.FreeAddrFromListener(t, listener)
+	peers := []discovery.Peer{{ID: "sts-0", Address: addr}}
+	source := &mutableDesired{peers: peers, generation: 1}
+
+	rs, err := NewRaftStore(RaftConfig{
+		Dir:                   dir,
+		NodeID:                "sts-0",
+		BindAddr:              addr,
+		CustomListener:        listener,
+		PerformanceMultiplier: 0.2,
+		DesiredPeers:          NewObservedDesiredPeers(source),
+	})
+	assert.NilError(t, err)
+	t.Cleanup(func() { _ = rs.Shutdown() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	assert.NilError(t, rs.WaitForLeader(ctx))
+
+	before, err := rs.GetConfiguration()
+	assert.NilError(t, err)
+
+	source.setError(errors.New("kubernetes API unavailable"))
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelDrain()
+	mode, err := rs.DrainForShutdown(drainCtx)
+	assert.Assert(t, err != nil, "an unknown desired set must fail the drain")
+	assert.Equal(t, string(mode), "")
+
+	after, err := rs.GetConfiguration()
+	assert.NilError(t, err)
+	assert.Assert(t, sameConfiguration(before, after), "a failed drain must never change membership")
+
+	draining, drainMode, drainErr := rs.DrainStatus()
+	assert.Assert(t, draining)
+	assert.Equal(t, drainMode, "")
+	assert.Assert(t, drainErr != "", "the drain error must be surfaced")
 }

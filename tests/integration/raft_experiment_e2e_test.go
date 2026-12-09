@@ -355,10 +355,10 @@ func (c *e2eCluster) observeShrink(ctx context.Context, started time.Time, basel
 }
 
 // ensureRemovedLeader forces a leader that the 3->1 shrink will remove. The
-// plan prefers the highest ordinal; go-raft exposes no targeted leadership
-// transfer, so the harness records the exact leader and retries until any
-// non-survivor (ordinal > 0) leads. Restarting the current leader is setup
-// only; the measured shrink itself uses only kubectl scale.
+// black-box harness has no in-process handle for a targeted transfer, so it
+// records the exact leader and retries until any non-survivor (ordinal > 0)
+// leads. Restarting the current leader is setup only; the measured shrink
+// itself uses only kubectl scale.
 func (c *e2eCluster) ensureRemovedLeader(ctx context.Context) {
 	c.t.Helper()
 	for attempt := 0; attempt < 10; attempt++ {
@@ -391,9 +391,10 @@ func (c *e2eCluster) ensureRemovedLeader(ctx context.Context) {
 }
 
 // ensureSurvivorLeader forces ordinal 0 (the only surviving Pod of a 3->1
-// shrink) to lead before the supported stepwise scale-down. The H2 contract
-// keeps ordinal 0 as leader; a removed leader must not self-remove under the
-// still-unfixed upstream ordering.
+// shrink) to lead before the stepwise scale-down. This keeps the additional
+// case deterministic and independent of leader handoff; a removed leader no
+// longer self-removes (go-raft v1.1.0), but the direct 3->1 case already
+// exercises the handoff explicitly.
 func (c *e2eCluster) ensureSurvivorLeader(ctx context.Context) {
 	c.t.Helper()
 	for attempt := 0; attempt < 12; attempt++ {

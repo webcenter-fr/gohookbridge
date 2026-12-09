@@ -119,8 +119,13 @@ type RaftConfig struct {
 	AtRest                   storage.Sealer
 	AtRestKeyFile            string
 	AutopilotEnabled         *bool // nil = auto (enabled when multi-node/StatefulSet lifecycle, disabled otherwise)
-	OnKeyringInstalled       func(*keyring.TLSKeyring)
-	Metrics                  observ.MetricsCollector
+	// DesiredPeerReapAfter is the minimum no-contact age before a dead,
+	// non-desired server may be reaped. Zero derives the library default
+	// (2 * TerminationGracePeriod). Positive values below 2 * grace are
+	// rejected.
+	DesiredPeerReapAfter time.Duration
+	OnKeyringInstalled   func(*keyring.TLSKeyring)
+	Metrics              observ.MetricsCollector
 }
 
 // statefulSetLifecycle reports whether the full StatefulSet discovery tuple is
@@ -170,6 +175,18 @@ func normalizeAndValidateRaftConfig(cfg *RaftConfig) error {
 	}
 	if cfg.TerminationGracePeriod != 0 && cfg.TerminationGracePeriod < minTerminationGracePeriod {
 		return fmt.Errorf("raft termination grace period must be at least %s, got %s", minTerminationGracePeriod, cfg.TerminationGracePeriod)
+	}
+	if cfg.DesiredPeerReapAfter < 0 {
+		return fmt.Errorf("raft desired peer reap threshold must be >= 0, got %s", cfg.DesiredPeerReapAfter)
+	}
+	if cfg.DesiredPeerReapAfter > 0 {
+		grace := cfg.TerminationGracePeriod
+		if grace == 0 {
+			grace = 60 * time.Second // go-raft default when unset
+		}
+		if minimum := 2 * grace; cfg.DesiredPeerReapAfter < minimum {
+			return fmt.Errorf("raft desired peer reap threshold must be at least 2x the termination grace period (%s), got %s", minimum, cfg.DesiredPeerReapAfter)
+		}
 	}
 
 	manualPaths := 0
@@ -374,6 +391,12 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 		goraftCfg.Autopilot.Enabled = *cfg.AutopilotEnabled
 	} else {
 		goraftCfg.Autopilot.Enabled = multiNode
+	}
+	// Zero keeps the library default (2 * TerminationGracePeriod). The library
+	// only reaps committed, non-desired, dead servers one at a time, so a
+	// desired-but-unreachable pod is never reaped.
+	if cfg.DesiredPeerReapAfter > 0 {
+		goraftCfg.Autopilot.DesiredPeerReapAfter = cfg.DesiredPeerReapAfter
 	}
 
 	// Resolve the shared at-rest sealer before constructing the provider and the
@@ -652,10 +675,13 @@ func (rs *RaftStore) ReconcileMembership(desired []RaftPeer, timeout time.Durati
 func (rs *RaftStore) StepDown(ctx context.Context) error { return rs.node.StepDown(ctx) }
 
 // DrainForShutdown performs lifecycle-aware shutdown: a remaining desired
-// ordinal transfers leadership best-effort, and a removed ordinal waits for
-// its committed removal and persists a tombstone. It is terminal upstream
-// (draining is never reset) and never falls back to LeaveCluster or a second
-// StepDown.
+// ordinal transfers leadership best-effort, and a removed ordinal only
+// observes its own committed removal (the desired leader commits it) before
+// persisting a tombstone. The upstream drain is observation-only and terminal
+// (draining is never reset), so this wrapper never falls back to a second
+// membership operation after success, error, or timeout. It delegates every
+// mode decision to go-raft and only verifies, read-only, that a restart drain
+// did not alter the voter set.
 func (rs *RaftStore) DrainForShutdown(ctx context.Context) (goraft.ShutdownMode, error) {
 	var before hraft.Configuration
 	beforeRead := false

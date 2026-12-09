@@ -419,6 +419,12 @@ var ServerFlags = []cli.Flag{
 		Value:   0,
 		EnvVars: []string{"GOHOOKBRIDGE_RAFT_PRESTOP_WAIT_TIMEOUT"},
 	},
+	&cli.DurationFlag{
+		Name:    "raft-desired-peer-reap-after",
+		Usage:   "Minimum no-contact age before a dead, non-desired voter is reaped. 0 derives 2x the termination grace period (120s at 60s grace); positive values below that minimum are rejected",
+		Value:   0,
+		EnvVars: []string{"GOHOOKBRIDGE_RAFT_DESIRED_PEER_REAP_AFTER"},
+	},
 	&cli.BoolFlag{
 		Name:    "raft-tls-client-auth",
 		Usage:   "Require and verify peer client certificates (mTLS)",

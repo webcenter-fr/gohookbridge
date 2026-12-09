@@ -80,6 +80,9 @@ func TestLiveDesiredScaleUpAndDownWithCleanRejoin(t *testing.T) {
 		node.desired.set(reduced, 3)
 	}
 	h.waitMembership(leader, 1)
+	// The desired survivor retains the replicated write across the committed
+	// 3->1 shrink, before any node rejoins.
+	waitForChannel(t, h.nodes[0].store, "scaled")
 
 	for i := 1; i < 3; i++ {
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -103,6 +106,75 @@ func TestLiveDesiredScaleUpAndDownWithCleanRejoin(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		waitForChannel(t, h.nodes[i].store, "scaled")
 	}
+}
+
+// TestRemovedLeaderTransfersAndCommitsDirectScaleDown forces a non-survivor
+// leader before a direct 3->1 shrink. go-raft v1.1.0 must transfer leadership
+// to the desired survivor, which commits both removals; the removed leader and
+// follower then drain with committed-absence scale-down modes. No node removes
+// itself and no recovery restart is involved.
+func TestRemovedLeaderTransfersAndCommitsDirectScaleDown(t *testing.T) {
+	h := newStatefulHarness(t, 3)
+	h.startAll()
+	h.waitMembership(h.waitLeader(), 3)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	leaderIndex := func() int {
+		for i, node := range h.nodes {
+			if node.store != nil && node.store.IsLeader() {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// Ordinal 0 must survive, so force the leader to be an ordinal that the
+	// shrink will remove: stop ordinal 0, let the remaining quorum elect, then
+	// restart ordinal 0 as a follower.
+	h.shutdownNode(0)
+	deadline := time.Now().Add(20 * time.Second)
+	for leaderIndex() <= 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	removedLeader := leaderIndex()
+	assert.Assert(t, removedLeader > 0, "the scale-down must start with a removed leader")
+	h.startNode(0)
+	h.waitMembership(h.nodes[removedLeader].store, 3)
+	// A restart can occasionally trigger a new election; keep stepping the
+	// survivor down until a removed ordinal leads again.
+	deadline = time.Now().Add(20 * time.Second)
+	for h.nodes[0].store.IsLeader() && time.Now().Before(deadline) {
+		assert.NilError(t, h.nodes[0].store.StepDown(ctx))
+		time.Sleep(100 * time.Millisecond)
+	}
+	removedLeader = leaderIndex()
+	assert.Assert(t, removedLeader > 0, "the scale-down must start with a removed leader")
+
+	assert.NilError(t, h.nodes[removedLeader].store.CreateChannel(ctx, &domain.Channel{ID: "direct-shrink"}))
+
+	reduced := []discovery.Peer{{ID: h.nodes[0].id, Address: h.nodes[0].addr}}
+	for _, node := range h.nodes {
+		node.desired.set(reduced, 2)
+	}
+	h.waitMembership(h.nodes[0].store, 1)
+	waitForChannel(t, h.nodes[0].store, "direct-shrink")
+
+	for i := 2; i >= 1; i-- {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		mode, err := h.nodes[i].store.DrainForShutdown(drainCtx)
+		drainCancel()
+		assert.NilError(t, err)
+		assert.Equal(t, mode, goraft.ShutdownScaleDown)
+		assert.Assert(t, h.nodes[i].store.TombstonePresent())
+		h.shutdownNode(i)
+	}
+
+	cfg, err := h.nodes[0].store.GetConfiguration()
+	assert.NilError(t, err)
+	assert.Equal(t, len(cfg.Servers), 1)
+	assert.Equal(t, string(cfg.Servers[0].ID), h.nodes[0].id)
 }
 
 func TestDesiredAPIFailureNeverShrinksMembership(t *testing.T) {
