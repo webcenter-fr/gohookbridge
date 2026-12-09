@@ -129,6 +129,8 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	cluster.checkSurvivors(ctx, []string{"gohookbridge-server-0"})
 	status := cluster.waitForMemberIDs(ctx, "gohookbridge-server-0", []string{"gohookbridge-server-0"})
 	assert.Equal(t, status.ClusterID, baseline.ClusterID, "direct scale-down must preserve the cluster identity")
+	t.Logf("direct 3->1 evidence: cluster_id=%s baseline_members=%v final_members=%v survivor_uid=%s survivor_restarts=%d",
+		status.ClusterID, memberIDs(baseline), memberIDs(status), one.UID, containerRestarts(one))
 	cluster.assertNoRecovery(ctx, "healthy direct scale-down to 1")
 	cluster.requireChannel(ctx, one.Name, channelID)
 	cluster.setBaseline([]corev1.Pod{one})
@@ -863,6 +865,11 @@ func (c *e2eCluster) scaleWithDrainEvidence(ctx context.Context, replicas int32)
 	var failures []string
 	for name := range removed {
 		text := logLinesAfter(streams[name].text(), scaleStart)
+		for _, line := range strings.Split(text, "\n") {
+			if strings.Contains(line, "RAFT_DRAIN_STATE") || strings.Contains(line, "raft drain completed") {
+				c.t.Logf("drain evidence %s: %s", name, line)
+			}
+		}
 		for _, marker := range []string{
 			"RAFT_DRAIN_STATE phase=enter",
 			"RAFT_DRAIN_STATE phase=exit",
