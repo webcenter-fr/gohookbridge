@@ -63,8 +63,16 @@ func (m *Gohookbridge) RaftLifecycle(
 	}}
 
 	if !experimentOnly {
-		// Focused fallback tests in a container (not the host).
-		testContainer := pipelineGoContainer(source, nonce).
+		// Focused fallback tests in a container (not the host). internal/web
+		// embeds the built SPA (//go:embed all:static), which is gitignored:
+		// generate it in-pipeline exactly like the Dockerfile's webbuild
+		// stage so the gate compiles on a clean checkout instead of relying
+		// on a locally built internal/web/static riding along in --source.
+		webStatic := buildWebStatic(source)
+		if _, err := webStatic.File("index.html").Sync(ctx); err != nil {
+			return "", fmt.Errorf("build web static assets for the focused tests: %w", err)
+		}
+		testContainer := pipelineGoContainer(source.WithDirectory("internal/web/static", webStatic), nonce).
 			WithExec([]string{"go", "test", "-race", "./internal/repository", "./internal/server", "./pkg/nats"},
 				dagger.ContainerWithExecOpts{Expect: dagger.ReturnTypeAny})
 		testOut, err := combinedOutput(ctx, testContainer)
@@ -204,6 +212,26 @@ func pipelineGoContainer(source *dagger.Directory, nonce string) *dagger.Contain
 		WithMountedCache("/go/pkg/mod", dag.CacheVolume("gomod")).
 		WithMountedCache("/root/.cache/go-build", dag.CacheVolume("go-build")).
 		WithEnvVariable(runNonceEnv, nonce)
+}
+
+// buildWebStatic reproduces the Dockerfile's webbuild stage (npm ci + nuxt
+// generate + copy-to-static) so the focused race tests can compile
+// internal/web: its //go:embed all:static requires the built SPA, which is
+// gitignored and therefore absent on a clean checkout. A locally built
+// internal/web/static already present in the mounted source is ignored and
+// rebuilt, so the gate never depends on the caller's tree state. node_modules
+// and previous build outputs are excluded from the copy, matching
+// .dockerignore.
+func buildWebStatic(source *dagger.Directory) *dagger.Directory {
+	return dag.Container().From(nodeImage).
+		WithDirectory("/src/web", source.Directory("web"), dagger.ContainerWithDirectoryOpts{
+			Exclude: []string{"node_modules", ".nuxt", ".output"},
+		}).
+		WithDirectory("/src/internal/web", source.Directory("internal/web")).
+		WithWorkdir("/src/web").
+		WithExec([]string{"npm", "ci"}).
+		WithExec([]string{"npm", "run", "build"}).
+		Directory("/src/internal/web/static")
 }
 
 // kubectlExec builds the base kubectl container against the live k3s service.
