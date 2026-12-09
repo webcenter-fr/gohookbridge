@@ -290,6 +290,14 @@ with a drain timeout; the leader continues reconciling the committed removal.
 That is a bounded failure, not a reason to fall back to self-removal or a
 downstream recovery restart.
 
+A removed follower whose log has not yet received the removal entry cannot
+advance its commit index from the leader's final notification, so its drain can
+hit that bounded timeout. It still performs no membership operation, exits
+within the grace budget, and the desired survivor keeps the committed
+configuration. This is a timing window in the removed follower's observation,
+not a reason for the survivor to recover or for the cluster to lose the
+shrink.
+
 Not normal lifecycle operations (recovery only, explicit approval required):
 
 - scale-to-zero and HPA-driven membership;
