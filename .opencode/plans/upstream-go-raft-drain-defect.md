@@ -18,7 +18,7 @@ evidence. No downstream workaround remains.
 
 - `github.com/disaster37/go-raft v1.1.1` (pre-fix evidence was collected on v1.0.1; the first lifecycle release was v1.1.0)
 - `github.com/hashicorp/raft v1.7.3`
-- `github.com/nats-io/nats-server/v2 v2.11.15` (embedded in the server process)
+- `github.com/nats-io/nats-server/v2 v2.12.12` (embedded in the server process; the pre-fix evidence below was collected on v2.11.15)
 - `rancher/k3s:v1.33.6-k3s1` (ephemeral Dagger gate)
 - Chart: managed self-signed TLS, 3 replicas, `podManagementPolicy: Parallel`,
   `terminationGracePeriodSeconds: 120`
