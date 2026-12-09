@@ -212,7 +212,8 @@ func TestRaftStatefulSetLifecycleE2E(t *testing.T) {
 	cluster.recordTimeline(ctx, "after-restarts")
 
 	// The UI is served and each pod remains Ready after the restarts.
-	base := cluster.baseURL(cluster.waitPodsReady(ctx, 1)[0])
+	pods = cluster.waitPodsReady(ctx, 3)
+	base := cluster.baseURL(pods[0])
 	readyReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/readyz", nil)
 	assert.NilError(t, err)
 	resp, err := cluster.insecureClient().Do(readyReq)
