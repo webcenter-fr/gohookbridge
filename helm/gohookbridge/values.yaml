@@ -225,9 +225,12 @@ encryption:
 # allow rules. Requires a CNI that enforces NetworkPolicy. Disabled by default
 # so the render stays compatible with clusters that do not support it (F05).
 # When enabled, the server gets a complete egress allow-list: DNS, the
-# Kubernetes API (TCP 443), and its same-release peers (Raft, NATS cluster,
-# leader forwarding). Every other destination is denied unless it is opted in
-# through serverEgressCIDRs.
+# Kubernetes API (TCP 443), and its server peers (Raft, NATS cluster, leader
+# forwarding). Every other destination is denied unless it is opted in through
+# serverEgressCIDRs. Server policies select the pre-existing {name, component}
+# pair rather than instance so an upgrade from chart 0.1.0 (whose pods carry no
+# instance label) keeps old and new peers connected during the rollout; two
+# releases of this chart in one namespace would cross-allow server traffic.
 networkPolicy:
   enabled: false
   # DNS egress is always allowed when enabled.

@@ -31,7 +31,6 @@ const (
 	dualTrustRaftPort          = 6001
 	dualTrustNATSPort          = 6222
 	dualTrustInternalHTTPPort  = 3333
-	dualTrustProbeTimeout      = 5 * time.Second
 )
 
 // tlsProbeClient is one source identity: the exact leaf the source pod
@@ -47,6 +46,14 @@ type tlsProbeClient struct {
 // every ordered source→destination pair on the Raft, NATS cluster, and internal
 // HTTPS ports. A preserved legacy leaf must be accepted while the trust anchor
 // exists and rejected after prune.
+//
+// Client-certificate verdicts are asserted only on the mTLS ports :6001 and
+// :6222. The internal HTTPS port :3333 intentionally uses
+// internalHTTPSConfig, which requests no client certificate, so no trust
+// decision exists there. The probe is capped at TLS 1.2: TLS 1.3 verifies the
+// client certificate after the client Finished, so a Dial followed by an
+// immediate Close would report a rejected leaf as accepted. At TLS 1.2 the
+// verdict is part of the handshake.
 //
 // It never changes values, Secrets, membership, or Pods. Credentials are read
 // with read-only `cat` execs from each source pod; the verifier process itself
@@ -227,14 +234,6 @@ func e2eArgValue(args []string, name string) string {
 // dualTrustRoots loads the current public bundle. The managed Secret bundle
 // includes every active anchor; if it is absent, the preserved manual node-set
 // Secret provides the current CA.
-// dualTrustTrust is the public verification material for one phase: the CA
-// pool plus, for self-signed managed keyrings, the exact certificates that
-// upstream pins (self-signed verification deliberately ignores DNS SANs).
-type dualTrustTrust struct {
-	roots      *x509.CertPool
-	selfSigned []*x509.Certificate
-}
-
 func (c *e2eCluster) dualTrustRoots(ctx context.Context, args []string) (dualTrustTrust, error) {
 	var candidates []struct{ secret, key string }
 	if name := e2eArgValue(args, "--raft-tls-ca-secret"); name != "" {
@@ -382,18 +381,24 @@ func (c *e2eCluster) legacyClient(ctx context.Context, pods []corev1.Pod) (*tlsP
 }
 
 // runDualTrustMatrix performs one fresh TLS handshake per ordered pair and
-// port. No connection, tls.Config, or session is reused.
+// listener. No connection, tls.Config, or session is reused. Every listener is
+// included: the client certificate is irrelevant on :3333, but the server
+// certificate still has to verify there.
 func (c *e2eCluster) runDualTrustMatrix(ctx context.Context, pods []corev1.Pod, args []string, sources []tlsProbeClient, trust dualTrustTrust) []string {
 	c.t.Helper()
-	ports := dualTrustPorts(args)
+	listeners := dualTrustListeners(args)
 	var failures []string
 	for _, source := range sources {
 		for _, destination := range pods {
 			serverName := dualTrustServerName(c.namespace, args, destination.Name)
-			for _, port := range ports {
-				addr := net.JoinHostPort(destination.Status.PodIP, strconv.Itoa(port))
-				if err := probeFreshTLS(ctx, addr, serverName, source.cert, trust); err != nil {
-					failures = append(failures, fmt.Sprintf("%s -> %s:%d (%s): %v", source.name, destination.Name, port, serverName, err))
+			for _, listener := range listeners {
+				addr := net.JoinHostPort(destination.Status.PodIP, strconv.Itoa(listener.port))
+				verdict, err := probeFreshTLS(ctx, addr, serverName, source.cert, trust)
+				switch {
+				case err != nil:
+					failures = append(failures, fmt.Sprintf("%s -> %s:%d (%s): probe inconclusive: %v", source.name, destination.Name, listener.port, serverName, err))
+				case !verdict.Accepted:
+					failures = append(failures, fmt.Sprintf("%s -> %s:%d (%s): client certificate %s", source.name, destination.Name, listener.port, serverName, verdict))
 				}
 			}
 		}
@@ -402,19 +407,23 @@ func (c *e2eCluster) runDualTrustMatrix(ctx context.Context, pods []corev1.Pod, 
 }
 
 // verifyLegacyHandshake proves the preserved old leaf is accepted while the
-// anchor exists and rejected after prune.
+// anchor exists and rejected after prune. Only the mTLS listeners are probed:
+// :3333 uses internalHTTPSConfig, which requests no client certificate at all,
+// so it can neither accept nor reject a client identity.
 func (c *e2eCluster) verifyLegacyHandshake(ctx context.Context, pods []corev1.Pod, args []string, legacy *tlsProbeClient, trust dualTrustTrust, wantAccepted bool, phase dualTrustPhase) {
 	c.t.Helper()
-	ports := dualTrustPorts(args)
+	listeners := dualTrustClientCertListeners(args)
 	var failures []string
 	for _, destination := range pods {
 		serverName := dualTrustServerName(c.namespace, args, destination.Name)
-		for _, port := range ports {
-			addr := net.JoinHostPort(destination.Status.PodIP, strconv.Itoa(port))
-			err := probeFreshTLS(ctx, addr, serverName, legacy.cert, trust)
-			accepted := err == nil
-			if accepted != wantAccepted {
-				failures = append(failures, fmt.Sprintf("legacy -> %s:%d (%s): accepted=%v want=%v err=%v", destination.Name, port, serverName, accepted, wantAccepted, err))
+		for _, listener := range listeners {
+			addr := net.JoinHostPort(destination.Status.PodIP, strconv.Itoa(listener.port))
+			verdict, err := probeFreshTLS(ctx, addr, serverName, legacy.cert, trust)
+			switch {
+			case err != nil:
+				failures = append(failures, fmt.Sprintf("legacy -> %s:%d (%s): probe inconclusive: %v", destination.Name, listener.port, serverName, err))
+			case verdict.Accepted != wantAccepted:
+				failures = append(failures, fmt.Sprintf("legacy -> %s:%d (%s): %s, want accepted=%v", destination.Name, listener.port, serverName, verdict, wantAccepted))
 			}
 		}
 	}
@@ -422,10 +431,14 @@ func (c *e2eCluster) verifyLegacyHandshake(ctx context.Context, pods []corev1.Po
 		c.dumpLogs(ctx)
 		c.t.Fatalf("legacy-leaf handshake matrix failed for phase %s:\n%s", phase, strings.Join(failures, "\n"))
 	}
+	ports := make([]string, 0, len(listeners))
+	for _, listener := range listeners {
+		ports = append(ports, ":"+strconv.Itoa(listener.port))
+	}
 	if wantAccepted {
-		c.t.Logf("legacy-leaf handshake matrix: accepted by every managed server (anchor present)")
+		c.t.Logf("legacy-leaf matrix on mTLS %s: accepted by every managed server (anchor present)", strings.Join(ports, ","))
 	} else {
-		c.t.Logf("legacy-leaf handshake matrix: rejected by every managed server (post-prune)")
+		c.t.Logf("legacy-leaf matrix on mTLS %s: rejected by every managed server (post-prune; :3333 excluded, no client cert requested)", strings.Join(ports, ","))
 	}
 }
 
@@ -447,7 +460,15 @@ func dualTrustServerName(namespace string, args []string, podName string) string
 	return name
 }
 
-func dualTrustPorts(args []string) []int {
+// dualTrustListener is one TLS listener of a managed server. requiresClientCert
+// distinguishes the mTLS Raft/NATS-cluster ports from the internal HTTPS port,
+// which requests no client certificate.
+type dualTrustListener struct {
+	port               int
+	requiresClientCert bool
+}
+
+func dualTrustListeners(args []string) []dualTrustListener {
 	raftPort := dualTrustRaftPort
 	if bind := e2eArgValue(args, "--raft-bind-addr"); bind != "" {
 		if _, port, err := net.SplitHostPort(bind); err == nil {
@@ -468,49 +489,24 @@ func dualTrustPorts(args []string) []int {
 			httpPort = parsed
 		}
 	}
-	return []int{raftPort, natsPort, httpPort}
+	return []dualTrustListener{
+		{port: raftPort, requiresClientCert: true},
+		{port: natsPort, requiresClientCert: true},
+		{port: httpPort},
+	}
 }
 
-// probeFreshTLS builds a new tls.Config and connection for every call.
-func probeFreshTLS(ctx context.Context, addr, serverName string, client tls.Certificate, trust dualTrustTrust) error {
-	cfg := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		RootCAs:      trust.roots,
-		Certificates: []tls.Certificate{client},
-	}
-	if len(trust.selfSigned) > 0 {
-		// Mirror go-raft's self-signed contract: exact-certificate pinning,
-		// no DNS SAN check.
-		// #nosec G402 -- verification is the exact-pin callback below.
-		cfg.InsecureSkipVerify = true
-		cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
-				return fmt.Errorf("peer presented no certificate")
-			}
-			leaf, err := x509.ParseCertificate(rawCerts[0])
-			if err != nil {
-				return err
-			}
-			now := time.Now()
-			for _, pin := range trust.selfSigned {
-				if bytes.Equal(pin.Raw, leaf.Raw) {
-					if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
-						return fmt.Errorf("pinned certificate is not currently valid")
-					}
-					return nil
-				}
-			}
-			return fmt.Errorf("presented self-signed certificate is not pinned")
+// dualTrustClientCertListeners keeps only the listeners that actually take a
+// client-certificate decision.
+func dualTrustClientCertListeners(args []string) []dualTrustListener {
+	listeners := dualTrustListeners(args)
+	out := listeners[:0]
+	for _, listener := range listeners {
+		if listener.requiresClientCert {
+			out = append(out, listener)
 		}
-	} else {
-		cfg.ServerName = serverName
 	}
-	dialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: dualTrustProbeTimeout}, Config: cfg}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return err
-	}
-	return conn.Close()
+	return out
 }
 
 // execRead reads one file from a source pod with a read-only `cat` through

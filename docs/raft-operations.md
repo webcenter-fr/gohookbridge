@@ -413,9 +413,17 @@ state without changing values, Secrets, membership, or Pods. It reads each
 voter's authenticated status, asserts the keyring tuple and cross-node
 convergence, then performs a fresh TLS handshake for every ordered
 source→destination pair on Raft `:6001`, NATS cluster `:6222`, and internal
-HTTPS `:3333` using the source Pod's current leaf. A preserved legacy leaf must
-be accepted while the anchor exists and rejected after prune. Run it where Pod
-IPs are routable (in-cluster Job or the cluster node):
+HTTPS `:3333` using the source Pod's current leaf. Client-certificate verdicts
+are asserted only on the mTLS listeners `:6001` and `:6222`: `:3333` uses
+`internalHTTPSConfig`, which requests no client certificate, so no trust
+decision is possible there. A preserved legacy leaf must be accepted while the
+anchor exists and rejected after prune. The probe caps the client-certificate
+check at TLS 1.2, where the verdict is part of the handshake: TLS 1.3 verifies
+the client certificate after the client `Finished`, so a `Dial` followed by an
+immediate `Close` would report a rejected leaf as accepted. A refused
+connection or an untrusted server certificate stays inconclusive and is never
+counted as rejection. Run it where Pod IPs are routable (in-cluster Job or the
+cluster node):
 
 `RAFT_DUAL_TRUST_PHASE` is `report`, `staged`, `active-dual`, or `post-prune`
 (`report` is the default). For example:
@@ -529,10 +537,26 @@ The default rule therefore allows:
 
 - DNS (UDP/TCP 53);
 - every resolved Kubernetes API frontend/backend address on its own TCP port;
-- the same release's server Pods on the Raft transport
-  (`server.raftPort`), the embedded NATS cluster route
-  (`server.natsClusterPort`), and the internal HTTP port
+- the server Pods on the Raft transport (`server.raftPort`), the embedded NATS
+  cluster route (`server.natsClusterPort`), and the internal HTTP port
   (`server.port`, used for leader forwarding).
+
+Server policy selectors deliberately use the pre-existing
+`app.kubernetes.io/name` + `app.kubernetes.io/component: server` pair, not
+`app.kubernetes.io/instance`. Pods created by chart 0.1.0 predate the instance
+template label, so an instance-scoped policy stops selecting them on the first
+rollout and isolates the old generation: the new pod cannot reach the old peers
+over Raft/NATS and crash-loops on `wait for raft leader` until the labels are
+patched by hand. The stable pair selects both generations for the whole
+rollout. This intentionally drops release scoping from the NetworkPolicy
+contract: two releases of this chart in one namespace cross-allow their server
+ingress/egress (each release's allow rules select both releases' server Pods),
+so use one namespace per release when that isolation matters. The instance
+label stays on the Pod template because the preStop helper lists same-release
+Pods by it. The release-scoped default-deny is unchanged; during the rollout
+the old Pods are selected by the server allow rules themselves, and
+NetworkPolicy semantics restrict any selected Pod to the union of its allowing
+rules, so both generations get the same effective allow-list.
 
 The API is resolved at render time from **two** sources, because some CNIs
 (for example `kube-router` on k3s) evaluate egress **after DNAT**:
@@ -762,3 +786,18 @@ unchanged** — `app.kubernetes.io/name` + `app.kubernetes.io/component` —
 which is what keeps the upgrade legal; selectors are immutable, and the
 `TestServerStatefulSetSelectorLocked` render test locks it. Plan the one-time
 roll for a maintenance window: N pods restart once, highest ordinal first.
+
+The same pair is the NetworkPolicy server selector, so an upgrade from chart
+0.1.0 needs no manual step: old and new Pods stay mutually reachable while the
+StatefulSet rolls. If an operator hit the old instance-scoped policy mid-upgrade
+(old pods invisible to the new chart's policy, new pods crash-looping on
+`wait for raft leader`), the one-line recovery is:
+
+```shell
+kubectl label pods -n gohookbridge -l app.kubernetes.io/component=server \
+  app.kubernetes.io/instance=gohookbridge --overwrite
+```
+
+That restores the old release-scoped contract for the current rollout;
+upgrading to this chart revision then removes the need for it. Do not patch the
+StatefulSet selector or the Pod template to work around it.

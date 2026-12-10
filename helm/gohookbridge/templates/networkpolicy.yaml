@@ -6,6 +6,10 @@
 # for the pods selected by an Egress policy below (server, client, proxy): a
 # pod selected by any egress rule has all other egress denied. The server rule
 # is therefore the complete allow-list, not an additional narrowing.
+# This policy stays release-scoped (instance). The server allow rules below
+# deliberately select by the pre-existing name+component pair instead, so an
+# upgrade from chart 0.1.0 (whose Pods had no instance label) keeps old and new
+# server pods selected; see gohookbridge.serverPolicySelectorLabels.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -30,8 +34,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/instance: {{ $instance }}
-      app.kubernetes.io/component: server
+      {{- include "gohookbridge.serverPolicySelectorLabels" . | nindent 6 }}
   policyTypes:
   - Ingress
   ingress:
@@ -62,8 +65,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/instance: {{ $instance }}
-      app.kubernetes.io/component: server
+      {{- include "gohookbridge.serverPolicySelectorLabels" . | nindent 6 }}
   policyTypes:
   - Ingress
   ingress:
@@ -81,16 +83,14 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/instance: {{ $instance }}
-      app.kubernetes.io/component: server
+      {{- include "gohookbridge.serverPolicySelectorLabels" . | nindent 6 }}
   policyTypes:
   - Ingress
   ingress:
   - from:
     - podSelector:
         matchLabels:
-          app.kubernetes.io/instance: {{ $instance }}
-          app.kubernetes.io/component: server
+          {{- include "gohookbridge.serverPolicySelectorLabels" . | nindent 10 }}
     ports:
     - protocol: TCP
       port: {{ .Values.server.raftPort }}
@@ -101,7 +101,7 @@ spec:
 ---
 # Server egress: DNS, the Kubernetes API endpoint (required for live desired
 # peers, the managed bootstrap Secret, generation fencing, release diagnostics,
-# and the preStop Pod observer), the same release's server peers (Raft, NATS
+# and the preStop Pod observer), the server peers (Raft, NATS
 # cluster routes, and leader forwarding), plus the configured OIDC/target
 # CIDRs. External endpoints stay opt-in via networkPolicy.serverEgressCIDRs.
 apiVersion: networking.k8s.io/v1
@@ -113,8 +113,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/instance: {{ $instance }}
-      app.kubernetes.io/component: server
+      {{- include "gohookbridge.serverPolicySelectorLabels" . | nindent 6 }}
   policyTypes:
   - Egress
   egress:
@@ -141,15 +140,15 @@ spec:
       port: {{ index . "port" }}
   {{- end }}
   {{- end }}
-  # Same-release server peers: Raft transport, NATS cluster route, and the
+  # Server peers: Raft transport, NATS cluster route, and the
   # leader-forwarding HTTP path. Peer hosts are pod FQDNs, so a podSelector is
-  # exact and survives IP churn.
+  # exact and survives IP churn. The selector covers both label generations
+  # during an upgrade from chart 0.1.0.
   {{- if .Values.server.enabled }}
   - to:
     - podSelector:
         matchLabels:
-          app.kubernetes.io/instance: {{ $instance }}
-          app.kubernetes.io/component: server
+          {{- include "gohookbridge.serverPolicySelectorLabels" . | nindent 10 }}
     ports:
     - protocol: TCP
       port: {{ .Values.server.raftPort }}

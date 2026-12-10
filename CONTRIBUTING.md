@@ -388,6 +388,10 @@ fencing, and single-replica recovery are provided by
   holds the composition and is covered by
   `TestOperatorPhaseGate*`/`TestRotationGateHoldsPhases`; the read-only live
   verifier is `TestRaftDualTrustPhaseVerifierE2E` (`RAFT_DUAL_TRUST_PHASE=report|staged|active-dual|post-prune`).
+  It asserts client-certificate verdicts only on the mTLS ports (`6001`,
+  `6222`); `3333` requests no client certificate, and the probe caps the
+  client-certificate check at TLS 1.2 because TLS 1.3 defers that verdict
+  until after the client `Finished`.
 - **Termination** — `preStop` sends `SIGTERM` only by default. The process
   performs a bounded `DrainForShutdown` within
   `--raft-termination-grace-period` minus 10s of HTTP/cleanup reserve. The

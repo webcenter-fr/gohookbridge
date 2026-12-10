@@ -300,6 +300,24 @@ Create a default fully qualified app name.
 {{- end }}
 
 {{/*
+Server Pod selector labels used by the server NetworkPolicies.
+
+Chart 0.1.0 rendered server Pods with exactly {app.kubernetes.io/name,
+app.kubernetes.io/component}; app.kubernetes.io/instance was added to the Pod
+template later for the release-scoped preStop helper. A policy that keys on
+instance therefore stops selecting the old Pods during the first rollout and
+isolates them from their new peers (Raft/NATS never converge). Policy
+selectors stay on the pre-existing pair so both generations are selected for
+the whole rollout. The trade-off is intentional: because this pair carries no
+release identity, two releases of this chart in one namespace cross-allow
+server ingress/egress, so use one namespace per release when isolation matters.
+*/}}
+{{- define "gohookbridge.serverPolicySelectorLabels" -}}
+app.kubernetes.io/name: {{ include "gohookbridge.name" . }}
+app.kubernetes.io/component: server
+{{- end }}
+
+{{/*
 Common labels
 */}}
 {{- define "gohookbridge.labels" -}}

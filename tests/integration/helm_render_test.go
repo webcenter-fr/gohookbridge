@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -206,15 +207,17 @@ func TestServerEgressNetworkPolicy(t *testing.T) {
 			"192.168.0.1/32:6443",
 		})
 
-		assert.Assert(t, parts.peer != nil, "the same-release peer rule must stay unchanged")
+		assert.Assert(t, parts.peer != nil, "the server peer rule must stay unchanged")
 		to := asSlice(t, parts.peer["to"])
 		assert.Equal(t, len(to), 1)
 		matchLabels := asMap(t, asMap(t, asMap(t, to[0])["podSelector"])["matchLabels"])
-		assert.Equal(t, matchLabels["app.kubernetes.io/instance"], "gohookbridge")
+		assert.Equal(t, matchLabels["app.kubernetes.io/name"], "gohookbridge")
 		assert.Equal(t, matchLabels["app.kubernetes.io/component"], "server")
+		assert.Assert(t, matchLabels["app.kubernetes.io/instance"] == nil,
+			"the peer selector must not require instance: chart 0.1.0 pods do not carry it")
 		peerPorts := rulePorts(t, parts.peer)
 		for _, want := range []float64{6001, 6222, 3333} {
-			assert.Assert(t, hasPort(peerPorts, "TCP", want), "same-release peers need TCP %v", want)
+			assert.Assert(t, hasPort(peerPorts, "TCP", want), "server peers need TCP %v", want)
 		}
 
 		assert.Equal(t, len(parts.external), 0, "no external rule is rendered by default")
@@ -412,6 +415,100 @@ func apiEgressPairs(t *testing.T, rules []map[string]any) []string {
 
 func formatPair(cidr string, port float64) string {
 	return cidr + ":" + strconv.FormatInt(int64(port), 10)
+}
+
+// previousChartServerPodLabels is the exact server Pod label set rendered by
+// chart 0.1.0: it predates the app.kubernetes.io/instance template label that
+// the release-scoped preStop helper needs. These literals are deliberately
+// explicit. The StatefulSet rolls one ordinal at a time, so an instance-keyed
+// policy would select only the new pods and cut the old peers off from
+// Raft/NATS (the home migration crash-looped pod-2 on "wait for raft leader"
+// until the labels were patched by hand).
+var previousChartServerPodLabels = map[string]string{
+	"app.kubernetes.io/name":      "gohookbridge",
+	"app.kubernetes.io/component": "server",
+}
+
+// currentChartServerPodLabels is the label set the current chart renders on
+// the server Pod template (it keeps instance for the preStop helper).
+var currentChartServerPodLabels = map[string]string{
+	"app.kubernetes.io/name":      "gohookbridge",
+	"app.kubernetes.io/instance":  "gohookbridge",
+	"app.kubernetes.io/component": "server",
+}
+
+// TestServerNetworkPolicySelectsPreInstancePods locks the upgrade path from
+// chart 0.1.0. Every policy that governs server traffic must select the old
+// label set as well as the current one; otherwise the first rollout isolates
+// the not-yet-replaced pods from their new peers.
+func TestServerNetworkPolicySelectsPreInstancePods(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("the helm binary is not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	assert.NilError(t, err)
+	chartPath := filepath.Join(repoRoot, "helm", "gohookbridge")
+
+	objects := renderObjects(t, chartPath,
+		"--set", "networkPolicy.enabled=true",
+		"--set-json", "networkPolicy.kubernetesApiEndpoints="+homeAPIEgress,
+	)
+
+	// The release-scoped default-deny stays instance-keyed: it cannot select
+	// 0.1.0 pods, and its allow-list companions keep them reachable. These are
+	// the policies that must bridge the two label generations.
+	for _, name := range []string{
+		"gohookbridge-gohookbridge-allow-public-edge",
+		"gohookbridge-gohookbridge-allow-internal-edge",
+		"gohookbridge-gohookbridge-allow-peer-server",
+		"gohookbridge-gohookbridge-allow-server-egress",
+	} {
+		policy := findObject(t, objects, "NetworkPolicy", name)
+		spec := asMap(t, policy["spec"])
+		selector := asMap(t, spec["podSelector"])
+		assertSelectorCoversPodLabels(t, name+" spec.podSelector", selector, previousChartServerPodLabels)
+		assertSelectorCoversPodLabels(t, name+" spec.podSelector", selector, currentChartServerPodLabels)
+
+		for i, rawRule := range asSlice(t, spec["ingress"]) {
+			for j, rawPeer := range asSlice(t, asMap(t, rawRule)["from"]) {
+				peer := asMap(t, rawPeer)
+				rawSelector, ok := peer["podSelector"]
+				if !ok {
+					continue
+				}
+				context := fmt.Sprintf("%s ingress[%d].from[%d].podSelector", name, i, j)
+				assertSelectorCoversPodLabels(t, context, asMap(t, rawSelector), previousChartServerPodLabels)
+				assertSelectorCoversPodLabels(t, context, asMap(t, rawSelector), currentChartServerPodLabels)
+			}
+		}
+		for i, rawRule := range asSlice(t, spec["egress"]) {
+			for j, rawPeer := range asSlice(t, asMap(t, rawRule)["to"]) {
+				peer := asMap(t, rawPeer)
+				rawSelector, ok := peer["podSelector"]
+				if !ok {
+					continue
+				}
+				context := fmt.Sprintf("%s egress[%d].to[%d].podSelector", name, i, j)
+				assertSelectorCoversPodLabels(t, context, asMap(t, rawSelector), previousChartServerPodLabels)
+				assertSelectorCoversPodLabels(t, context, asMap(t, rawSelector), currentChartServerPodLabels)
+			}
+		}
+	}
+}
+
+// assertSelectorCoversPodLabels proves a rendered podSelector matches a Pod
+// label set: every required label must exist with the same value. It rejects
+// matchExpressions so the contract stays portable across CNIs.
+func assertSelectorCoversPodLabels(t *testing.T, context string, selector map[string]any, podLabels map[string]string) {
+	t.Helper()
+	assert.Assert(t, selector["matchExpressions"] == nil, "%s must use matchLabels only", context)
+	matchLabels := asMap(t, selector["matchLabels"])
+	assert.Assert(t, len(matchLabels) > 0, "%s must select at least one label", context)
+	for key, want := range matchLabels {
+		got, ok := podLabels[key]
+		assert.Assert(t, ok, "%s requires %s=%v, which this Pod label set does not carry: %v", context, key, want, podLabels)
+		assert.Equal(t, want, got, "%s requires %s=%v but the Pod has %q", context, key, want, got)
+	}
 }
 
 // F06: private ingress without an internal LB or allowlist fails the render.
