@@ -25,7 +25,6 @@ import (
 )
 
 const (
-	dualTrustManagedLeafPath   = "/data/raft/tls/leaf.pem"
 	dualTrustManualCertPath    = "/etc/gohookbridge/tls/tls.crt"
 	dualTrustManualKeyPath     = "/etc/gohookbridge/tls/tls.key"
 	dualTrustDefaultLegacyName = "gohookbridge-server-tls-nodes"

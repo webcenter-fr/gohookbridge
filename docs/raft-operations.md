@@ -417,9 +417,12 @@ HTTPS `:3333` using the source Pod's current leaf. A preserved legacy leaf must
 be accepted while the anchor exists and rejected after prune. Run it where Pod
 IPs are routable (in-cluster Job or the cluster node):
 
+`RAFT_DUAL_TRUST_PHASE` is `report`, `staged`, `active-dual`, or `post-prune`
+(`report` is the default). For example:
+
 ```shell
 RAFT_K8S_E2E=1 \
-RAFT_DUAL_TRUST_PHASE=staged \        # report | staged | active-dual | post-prune
+RAFT_DUAL_TRUST_PHASE=staged \
 RAFT_DUAL_TRUST_LEGACY_SECRET=gohookbridge-server-tls-nodes \
 RAFT_E2E_ADMIN_PASSWORD=... \
   go test -tags e2e -v -timeout 20m \

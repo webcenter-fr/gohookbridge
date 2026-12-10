@@ -28,9 +28,6 @@ const (
 	RotationGatePrune RotationGatePhase = "prune"
 )
 
-// String returns the flag value of the phase.
-func (p RotationGatePhase) String() string { return string(p) }
-
 // ParseRotationGatePhase parses the operator-visible phase value. Empty and
 // unknown values are rejected so a typo fails startup instead of silently
 // allowing an irreversible transition.
