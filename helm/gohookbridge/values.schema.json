@@ -205,6 +205,28 @@
         "kubernetesApiCIDR": {
           "type": "string"
         },
+        "kubernetesApiEndpoints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "address",
+              "port"
+            ],
+            "properties": {
+              "address": {
+                "type": "string",
+                "minLength": 1
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              }
+            }
+          }
+        },
         "serverEgressCIDRs": {
           "type": "array",
           "items": {

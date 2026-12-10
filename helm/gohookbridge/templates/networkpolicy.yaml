@@ -1,4 +1,5 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- include "gohookbridge.validateNetworkPolicy" . -}}
 {{- $fullname := include "gohookbridge.fullname" . -}}
 {{- $instance := .Release.Name -}}
 # Default-deny all ingress for this release's pods. Egress is default-deny only
@@ -122,19 +123,23 @@ spec:
       port: {{ .Values.networkPolicy.dnsPort }}
     - protocol: TCP
       port: {{ .Values.networkPolicy.dnsPort }}
-  # Kubernetes API server (ClusterIP of the default/kubernetes Service). The
-  # endpoint is a host route on 443 only; it is resolved with lookup or pinned
-  # through networkPolicy.kubernetesApiCIDR (see _helpers.tpl). No server pod
-  # means no API client, so a client/proxy-only release needs no rule.
+  # Kubernetes API server: one rule per resolved frontend/backend address and
+  # TCP port. kube-router evaluates egress after DNAT, so the API Service
+  # ClusterIP (10.43.0.1:443 on home) and the real endpoint
+  # (192.168.0.1:6443 on home) are both required. The pairs come from the
+  # explicit networkPolicy.kubernetesApiEndpoints list or from both the
+  # default/kubernetes Service and its label-selected EndpointSlice (see
+  # _helpers.tpl). No server pod means no API client, so a client/proxy-only
+  # release needs no rule.
   {{- if .Values.server.enabled }}
+  {{- range (include "gohookbridge.kubernetesApiEgressRules" . | fromJsonArray) }}
   - to:
-    {{- range (splitList " " (include "gohookbridge.kubernetesApiCIDRs" .)) }}
     - ipBlock:
-        cidr: {{ . }}
-    {{- end }}
+        cidr: {{ index . "cidr" }}
     ports:
     - protocol: TCP
-      port: 443
+      port: {{ index . "port" }}
+  {{- end }}
   {{- end }}
   # Same-release server peers: Raft transport, NATS cluster route, and the
   # leader-forwarding HTTP path. Peer hosts are pod FQDNs, so a podSelector is

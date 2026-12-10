@@ -226,16 +226,26 @@ networkPolicy:
   enabled: false
   # DNS egress is always allowed when enabled.
   dnsPort: 53
-  # Kubernetes API endpoint used by the server at startup and runtime (live
-  # desired peers, managed bootstrap Secret, generation fencing, diagnostics,
-  # and the preStop Pod observer). When empty, the chart resolves the
-  # default/kubernetes Service ClusterIP with Helm's lookup and renders a host
-  # route on TCP 443 (/32 IPv4, /128 IPv6). Offline renders (helm template,
-  # Argo CD, helm install --dry-run=client) have no lookup result: set this to
-  # the API Service ClusterIP (comma-separated for dual-stack) or the render
-  # FAILS with an actionable message. It never falls back to 0.0.0.0/0 or the
-  # whole service CIDR.
-  kubernetesApiCIDR: ""             # e.g. 10.43.0.1 (k3s) or 10.96.0.1 (kubeadm)
+  # Kubernetes API egress endpoints used by the server at startup and runtime
+  # (live desired peers, managed bootstrap Secret, generation fencing,
+  # diagnostics, and the preStop Pod observer). Each entry is one literal host
+  # address and one TCP port; IPv4 renders /32 and IPv6 /128, and entries are
+  # deduplicated and sorted.
+  #
+  # When empty, the chart performs BOTH lookups: the default/kubernetes Service
+  # ClusterIPs with their Service TCP ports, and the EndpointSlice addresses
+  # selected by kubernetes.io/service-name=kubernetes with the EndpointSlice TCP
+  # ports. Both are required because CNIs such as kube-router evaluate egress
+  # after DNAT: the Service ClusterIP alone is ineffective. Offline renders
+  # (helm template, Argo CD, helm install --dry-run=client) have no lookup
+  # result, so set the complete frontend+backend list here or the render FAILS
+  # CLOSED. A non-empty list is the complete rule set and disables lookup; it
+  # never widens to 0.0.0.0/0 or a service/network CIDR.
+  kubernetesApiEndpoints: []
+  # - address: 10.43.0.1
+  #   port: 443
+  # - address: 192.168.0.1
+  #   port: 6443
   # Additional external CIDRs the server may reach on all ports: OIDC
   # discovery/JWKS/token/userinfo and any other outbound integration. These
   # are operator-provided and never opened by default.
