@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -171,6 +172,185 @@ func TestImportBootstrapSecretScript(t *testing.T) {
 	assert.Assert(t, err != nil, "an existing managed Secret must not be overwritten")
 }
 
+// TestImportBootstrapSecretGeneratedPath proves the dual-trust generated
+// import refuses a fingerprint mismatch, an existing Secret, a non-CA or
+// expired legacy certificate, and a missing KEK, and never prints key material.
+func TestImportBootstrapSecretGeneratedPath(t *testing.T) {
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Skip("openssl is not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	assert.NilError(t, err)
+	script := filepath.Join(repoRoot, "scripts", "import-raft-bootstrap-secret.sh")
+
+	caDir := t.TempDir()
+	runCommand(t, caDir, "genrsa", "-out", "ca.key", "2048")
+	runCommand(t, caDir, "req", "-x509", "-new", "-nodes", "-key", "ca.key", "-sha256",
+		"-days", "30", "-subj", "/CN=legacy-raft-ca", "-out", "ca.crt")
+	caCert := filepath.Join(caDir, "ca.crt")
+	fingerprint := certificateFingerprint(t, caCert)
+
+	kekPath := filepath.Join(t.TempDir(), "key.json")
+	assert.NilError(t, os.WriteFile(kekPath, []byte(`{"primary":"k1","keys":{"k1":"c2VjcmV0LWtleS1tYXRlcmlhbA=="}}`), 0o600))
+
+	binDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "gohookbridge.log")
+	writeFakeGohookbridge(t, binDir, logPath)
+	writeFakeKubectl(t, binDir, "missing", filepath.Join(t.TempDir(), "kubectl.log"))
+
+	// Success: the script verifies the public certificate and delegates to the
+	// go-raft v1.1.2 binary with metadata only.
+	out, err := runScriptWithOutput(t, binDir+":"+os.Getenv("PATH"), script,
+		"--namespace", "gohookbridge",
+		"--secret", "gohookbridge-server-raft-keyring",
+		"--generate-managed-ca",
+		"--legacy-ca-cert", caCert,
+		"--legacy-ca-sha256", fingerprint,
+		"--cluster-id", "0123456789abcdef0123456789abcdef",
+		"--generation", "3",
+		"--at-rest-key-file", kekPath,
+	)
+	assert.NilError(t, err, "generated import failed:\n%s", out)
+
+	logged, err := os.ReadFile(logPath)
+	assert.NilError(t, err)
+	args := string(logged)
+	for _, want := range []string{
+		"server raft-bootstrap-import",
+		"--legacy-ca-cert " + caCert,
+		"--legacy-ca-sha256 " + fingerprint,
+		"--cluster-id 0123456789abcdef0123456789abcdef",
+		"--generation 3",
+		"--at-rest-key-file " + kekPath,
+		"--ca-validity 262800h",
+	} {
+		assert.Assert(t, strings.Contains(args, want), "the binary must receive %q:\n%s", want, args)
+	}
+	assert.Assert(t, !strings.Contains(args, "--ca-key"), "the generated path must not pass a CA private key")
+	assert.Assert(t, !strings.Contains(args, "--ca-cert"), "the generated path must not pass a raw CA cert")
+	assert.Assert(t, !strings.Contains(args, "bootstrap-token"), "the script must never pass a token on argv")
+	for _, forbidden := range []string{"PRIVATE KEY", "BEGIN CERTIFICATE", "c2VjcmV0LWtleS1tYXRlcmlhbA"} {
+		assert.Assert(t, !strings.Contains(out, forbidden), "output leaked %q:\n%s", forbidden, out)
+	}
+
+	// The legacy and raw paths are mutually exclusive.
+	_, err = runScriptWithOutput(t, binDir+":"+os.Getenv("PATH"), script,
+		"--namespace", "gohookbridge", "--secret", "managed",
+		"--generate-managed-ca", "--legacy-ca-cert", caCert,
+		"--legacy-ca-sha256", fingerprint, "--cluster-id", "id", "--generation", "3",
+		"--at-rest-key-file", kekPath,
+		"--ca-cert", caCert, "--ca-key", filepath.Join(caDir, "ca.key"),
+	)
+	assert.Assert(t, err != nil, "combining both import paths must fail")
+
+	// Fingerprint mismatch is refused before the binary runs.
+	assert.NilError(t, os.Remove(logPath))
+	_, err = runScriptWithOutput(t, binDir+":"+os.Getenv("PATH"), script,
+		"--namespace", "gohookbridge", "--secret", "managed",
+		"--generate-managed-ca", "--legacy-ca-cert", caCert,
+		"--legacy-ca-sha256", strings.Repeat("0", 64),
+		"--cluster-id", "id", "--generation", "3", "--at-rest-key-file", kekPath,
+	)
+	assert.Assert(t, err != nil, "a fingerprint mismatch must fail")
+	_, statErr := os.Stat(logPath)
+	assert.Assert(t, errors.Is(statErr, os.ErrNotExist), "the binary must not run on a fingerprint mismatch")
+
+	// An existing Secret of any kind is refused.
+	writeFakeKubectl(t, binDir, "exists", filepath.Join(t.TempDir(), "kubectl.log"))
+	_, err = runScriptWithOutput(t, binDir+":"+os.Getenv("PATH"), script,
+		"--namespace", "gohookbridge", "--secret", "managed",
+		"--generate-managed-ca", "--legacy-ca-cert", caCert,
+		"--legacy-ca-sha256", fingerprint,
+		"--cluster-id", "id", "--generation", "3", "--at-rest-key-file", kekPath,
+	)
+	assert.Assert(t, err != nil, "an existing Secret must not be overwritten")
+	writeFakeKubectl(t, binDir, "missing", filepath.Join(t.TempDir(), "kubectl.log"))
+
+	// A missing or empty KEK file is refused.
+	for _, kek := range []string{filepath.Join(t.TempDir(), "absent.json"), writeEmptyFile(t)} {
+		_, err = runScriptWithOutput(t, binDir+":"+os.Getenv("PATH"), script,
+			"--namespace", "gohookbridge", "--secret", "managed",
+			"--generate-managed-ca", "--legacy-ca-cert", caCert,
+			"--legacy-ca-sha256", fingerprint,
+			"--cluster-id", "id", "--generation", "3", "--at-rest-key-file", kek,
+		)
+		assert.Assert(t, err != nil, "KEK %q must be refused", kek)
+	}
+
+	// An expired CA certificate is refused.
+	expiredDir := t.TempDir()
+	runCommand(t, expiredDir, "genrsa", "-out", "ca.key", "2048")
+	runCommand(t, expiredDir, "req", "-x509", "-new", "-nodes", "-key", "ca.key", "-sha256",
+		"-subj", "/CN=expired-raft-ca",
+		"-not_before", "20190101000000Z", "-not_after", "20200101000000Z", "-out", "ca.crt")
+	expired := filepath.Join(expiredDir, "ca.crt")
+	_, err = runScriptWithOutput(t, binDir+":"+os.Getenv("PATH"), script,
+		"--namespace", "gohookbridge", "--secret", "managed",
+		"--generate-managed-ca", "--legacy-ca-cert", expired,
+		"--legacy-ca-sha256", certificateFingerprint(t, expired),
+		"--cluster-id", "id", "--generation", "3", "--at-rest-key-file", kekPath,
+	)
+	assert.Assert(t, err != nil, "an expired legacy CA must fail")
+
+	// A non-CA certificate is refused.
+	leafDir := t.TempDir()
+	runCommand(t, leafDir, "genrsa", "-out", "leaf.key", "2048")
+	runCommand(t, leafDir, "req", "-x509", "-new", "-nodes", "-key", "leaf.key", "-sha256",
+		"-days", "30", "-subj", "/CN=leaf-not-a-ca",
+		"-addext", "basicConstraints=critical,CA:FALSE", "-out", "leaf.crt")
+	leaf := filepath.Join(leafDir, "leaf.crt")
+	_, err = runScriptWithOutput(t, binDir+":"+os.Getenv("PATH"), script,
+		"--namespace", "gohookbridge", "--secret", "managed",
+		"--generate-managed-ca", "--legacy-ca-cert", leaf,
+		"--legacy-ca-sha256", certificateFingerprint(t, leaf),
+		"--cluster-id", "id", "--generation", "3", "--at-rest-key-file", kekPath,
+	)
+	assert.Assert(t, err != nil, "a non-CA legacy certificate must fail")
+}
+
+func certificateFingerprint(t *testing.T, path string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "openssl", "x509", "-in", path, "-noout", "-fingerprint", "-sha256")
+	out, err := cmd.Output()
+	assert.NilError(t, err)
+	line := strings.TrimSpace(string(out))
+	_, value, ok := strings.Cut(line, "=")
+	assert.Assert(t, ok, "unexpected fingerprint output: %q", line)
+	return strings.ToLower(strings.ReplaceAll(value, ":", ""))
+}
+
+func writeEmptyFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "empty.json")
+	assert.NilError(t, os.WriteFile(path, nil, 0o600))
+	return path
+}
+
+// writeFakeGohookbridge stands in for the go-raft v1.1.2 binary. It records
+// its arguments and prints metadata only.
+func writeFakeGohookbridge(t *testing.T, dir, logPath string) {
+	t.Helper()
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> ` + logPath + `
+cat <<'EOF'
+Imported managed Raft bootstrap Secret gohookbridge/managed.
+cluster-id: 0123456789abcdef0123456789abcdef
+generation: 3
+bootstrap-state: ready
+keyring: phase=staged term=1 index=0 keys=2 active=raft-trust-0000000000000000
+legacy-ca-sha256: 0000000000000000000000000000000000000000000000000000000000000000
+new-ca-sha256: 1111111111111111111111111111111111111111111111111111111111111111
+ca.key: empty (STAGED trust-only active key)
+No private key, token, PEM, or KEK material was printed.
+EOF
+`
+	path := filepath.Join(dir, "gohookbridge")
+	assert.NilError(t, os.WriteFile(path, []byte(script), 0o755))
+}
+
 // TestExportSharedCAScript proves the exporter writes 0600 files, prints no key
 // material, and refuses a STAGED/ACTIVE_DUAL keyring.
 func TestExportSharedCAScript(t *testing.T) {
@@ -246,14 +426,18 @@ func runScriptWithOutput(t *testing.T, extraPath, script string, args ...string)
 }
 
 // writeFakeKubectl emulates the create/get calls used by the importer.
+// A missing Secret exits 0 with empty output, matching
+// `kubectl get --ignore-not-found -o name`.
 func writeFakeKubectl(t *testing.T, dir, mode, logPath string) {
 	t.Helper()
 	script := `#!/usr/bin/env bash
 set -euo pipefail
 if [ "$1" = "-n" ]; then shift 2; fi
 if [ "$1" = "get" ] && [ "$2" = "secret" ]; then
-  if [ "` + mode + `" = "exists" ]; then exit 0; fi
-  exit 1
+  if [ "` + mode + `" = "exists" ]; then
+    echo "secret/gohookbridge-server-raft-keyring"
+  fi
+  exit 0
 fi
 if [ "$1" = "create" ]; then
   printf '%s\n' "$*" >> ` + logPath + `

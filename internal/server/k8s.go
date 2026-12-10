@@ -62,6 +62,14 @@ func newDesiredPeerResolver(client kubernetes.Interface, namespace, statefulSet,
 // requireImportedBootstrapSecret fails closed when manual TLS is configured
 // without the managed bootstrap Secret. Allowing the managed provider to claim
 // in that situation would mint a second CA and a misleading cluster identity.
+//
+// Two imported shapes are accepted:
+//   - the legacy raw CA pair: nonempty ca.crt and ca.key;
+//   - the dual-trust generated import: nonempty keyring.json and ca-bundle.crt.
+//
+// Detailed trust-only/identity/sealer validation stays fail-closed in the
+// library (LoadKeyring/startup). This guard never accepts mere Secret
+// existence and never permits an automatic CA claim for existing state.
 func requireImportedBootstrapSecret(ctx context.Context, client kubernetes.Interface, namespace, secret string) error {
 	if client == nil || namespace == "" || secret == "" {
 		return fmt.Errorf("manual TLS requires the imported managed bootstrap Secret %s/%s", namespace, secret)
@@ -73,8 +81,19 @@ func requireImportedBootstrapSecret(ctx context.Context, client kubernetes.Inter
 		}
 		return fmt.Errorf("read managed bootstrap Secret %s/%s: %w", namespace, secret, err)
 	}
-	if len(imported.Data["ca.crt"]) == 0 || len(imported.Data["ca.key"]) == 0 {
-		return fmt.Errorf("managed bootstrap Secret %s/%s has no imported CA material; run scripts/import-raft-bootstrap-secret.sh", namespace, secret)
+	if hasRawBootstrapMaterial(imported.Data) || hasStructuredBootstrapMaterial(imported.Data) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("managed bootstrap Secret %s/%s has neither an imported ca.crt/ca.key pair nor a structured keyring.json with ca-bundle.crt; run scripts/import-raft-bootstrap-secret.sh", namespace, secret)
+}
+
+// hasRawBootstrapMaterial reports the legacy raw cert+key import shape.
+func hasRawBootstrapMaterial(data map[string][]byte) bool {
+	return len(data["ca.crt"]) > 0 && len(data["ca.key"]) > 0
+}
+
+// hasStructuredBootstrapMaterial reports the generated dual-trust import shape.
+// The keyring content itself is validated by the library, not here.
+func hasStructuredBootstrapMaterial(data map[string][]byte) bool {
+	return len(data["keyring.json"]) > 0 && len(data["ca-bundle.crt"]) > 0
 }

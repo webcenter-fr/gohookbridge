@@ -217,6 +217,57 @@ Preconditions: healthy quorum, settled SharedCA, matching offline CA cert/key,
 PVC and Secret backups, current Raft snapshots, a shared KEK, no plaintext
 StatefulSet, and no active manual rotation.
 
+### Dual-trust managed-CA import (go-raft v1.1.2)
+
+When the legacy CA **private key is not available** but its certificate is,
+import a provider-generated managed SharedCA instead of the raw pair. The
+legacy CA becomes a certificate-only (`TrustOnly`) anchor; the provider mints
+the new CA and its key is sealed in `keyring.json` with the shared KEK:
+
+```shell
+scripts/import-raft-bootstrap-secret.sh \
+  --namespace gohookbridge \
+  --secret gohookbridge-server-raft-keyring \
+  --generate-managed-ca \
+  --legacy-ca-cert ./offline/legacy-ca.pem \
+  --legacy-ca-sha256 375718dc0020dab37d01ba61109a7b05451e20f474fc85af9d6945eee0893404 \
+  --cluster-id "$CLUSTER_ID" --generation 3 \
+  --at-rest-key-file ./offline/key.json
+```
+
+The generated path is mutually exclusive with `--ca-cert/--ca-key`. It verifies
+the public legacy certificate fingerprint, refuses expired or non-CA
+certificates, refuses any existing Secret (including an identity match),
+requires a real KEK (no plaintext sealer), and prints only metadata and
+fingerprints. The imported Secret is a two-key STAGED keyring with the legacy
+key active and the new full key pending.
+
+The ordering guarantees below are part of the library contract, not optional
+operational advice:
+
+- **No old binary may run once the managed STAGED keyring exists.** A v1.1.1
+  or older reader does not understand `trust_only`; the digest format changes
+  to version 2 so it fails closed instead of silently dropping the anchor.
+  Roll the new build to every voter before the managed Secret is consumed.
+- **After the STAGED FSM commit, rollback is only to a v1.1.2-based build**
+  (for example the same build in `manual`/`shared-ca` with rotation false).
+  Never roll back to v1.0.0/v1.1.1, restore a legacy-only bundle while a
+  managed/new-leaf pod remains, or edit FSM/Secret digests.
+- **The imported Secret starts at `(Term=1, index=0)`.** The first in-band
+  publication normalizes and commits `(T1, I1, D1)`; from then on the FSM log
+  index is authoritative, not the imported index. Do not treat the import as a
+  committed FSM transition.
+- **Resume reuses the same Secret, CA, generation, and KEK; never re-import.**
+  The generated importer deliberately refuses to create a second Secret, and a
+  parallel import would mint a second CA.
+- **The legacy anchor must remain valid for the whole migration.** Prune the
+  trust-only key before its certificate `NotAfter`; an expired anchor blocks
+  the STAGED/ACTIVE_DUAL handshake gate. Check the expiry during P1.
+- **During STAGED with a trust-only active key, `ca.key` is empty and the new
+  private key exists only sealed in `keyring.json`.** From ACTIVE_DUAL onward
+  the active key is the new full CA and publication exposes `ca.key`; protect
+  every managed Secret backup (and the KEK) accordingly.
+
 1. **Import the CA into the managed Secret** (once, offline):
 
    ```shell
@@ -228,8 +279,9 @@ StatefulSet, and no active manual rotation.
 
    The tool refuses to overwrite an existing managed Secret and prints no key
    material. `mode=manual` now fails closed at startup if this Secret is absent
-   or has no `ca.crt`/`ca.key`, so this step is mandatory. Do not delete or
-   repurpose the manual node-set Secret yet.
+   or contains neither an imported `ca.crt`/`ca.key` pair nor a structured
+   `keyring.json` + `ca-bundle.crt`. Do not delete or repurpose the manual
+   node-set Secret yet.
 
 2. **First upgrade (manual ownership, managed fencing):** set
    `server.raft.tls.mode=manual`, `pkiMode=shared-ca`,
@@ -252,8 +304,13 @@ StatefulSet, and no active manual rotation.
   Secrets/snapshots.
 - If self-signed is active, first return to SharedCA and wait for the final
   prune/settled publication.
-- Never roll back during STAGED/ACTIVE_DUAL, after an identity change, or while
-  desired/current membership differs.
+- Never roll back to v1.0.0/v1.1.1 or any build older than go-raft v1.1.2 while
+  a trust-only/dual-trust keyring exists. A rollback from STAGED/ACTIVE_DUAL is
+  allowed only into the same v1.1.2-based build (for example
+  `mode=manual`/`shared-ca` with rotation false), retaining dual trust and the
+  original leaf files. Never edit FSM/Secret digests or restore legacy-only
+  trust while a managed/new-leaf pod remains. Never roll back after an identity
+  change or while desired/current membership differs.
 - Export the active CA offline:
 
   ```shell
@@ -336,26 +393,54 @@ for the server pod: any destination not listed is denied, including the API.
 The default rule therefore allows:
 
 - DNS (UDP/TCP 53);
-- the Kubernetes API endpoint on TCP 443;
+- every resolved Kubernetes API frontend/backend address on its own TCP port;
 - the same release's server Pods on the Raft transport
   (`server.raftPort`), the embedded NATS cluster route
   (`server.natsClusterPort`), and the internal HTTP port
   (`server.port`, used for leader forwarding).
 
-The API endpoint is resolved at render time with Helm's `lookup` of the
-`kubernetes` Service in the `default` namespace, rendered as a host route
-(`/32` IPv4, `/128` IPv6). Offline renderers (`helm template`, Argo CD, and
+The API is resolved at render time from **two** sources, because some CNIs
+(for example `kube-router` on k3s) evaluate egress **after DNAT**:
+
+- the `default/kubernetes` Service ClusterIPs crossed with every Service TCP
+  port (for example `10.43.0.1/32:443` on `home`);
+- the addresses of every `discovery.k8s.io/v1` EndpointSlice labelled
+  `kubernetes.io/service-name=kubernetes`, crossed with that slice's TCP ports
+  (for example `192.168.0.1/32:6443` on `home`).
+
+Both lookups are mandatory. Every address becomes a host route (`/32` IPv4,
+`/128` IPv6); pairs are deduplicated and sorted, so multiple endpoints and
+dual-stack are stable. A missing Service frontend, a missing selected
+EndpointSlice, a slice without a TCP port, or an `FQDN` slice fails the render:
+the chart never renders a partial rule set, `0.0.0.0/0`, `::/0`, or a
+service-wide CIDR.
+
+Offline renderers (`helm template`, Argo CD, and
 `helm install --dry-run=client`) have no lookup result. For those, set
-`networkPolicy.kubernetesApiCIDR` to the API Service ClusterIP (for example
-`10.43.0.1` on k3s or `10.96.0.1` on kubeadm); comma-separate a dual-stack
-pair. Without either source the render fails closed with an actionable message.
-The chart never substitutes `0.0.0.0/0` or the whole service CIDR.
+`networkPolicy.kubernetesApiEndpoints` to the **complete** frontend+backend
+list; a non-empty list is the whole rule set and disables both lookups:
+
+```yaml
+networkPolicy:
+  enabled: true
+  kubernetesApiEndpoints:
+    - address: 10.43.0.1    # default/kubernetes Service ClusterIP (pre-DNAT)
+      port: 443
+    - address: 192.168.0.1  # real API endpoint (post-DNAT)
+      port: 6443
+```
+
+Addresses are literal IPv4/IPv6 hosts, never CIDRs or bracketed IPv6.
+`networkPolicy.kubernetesApiCIDR` is no longer supported: a ClusterIP alone
+cannot express the post-DNAT endpoint, so setting it fails with a migration
+message. Without either source the render fails closed with an actionable
+message.
 
 External endpoints remain opt-in through `networkPolicy.serverEgressCIDRs`.
 That is required for OIDC discovery, JWKS refresh, token exchange, and
 userinfo, and for any other outbound integration. Add the narrowest CIDR for
 the provider; the rendered rule keeps the chart's all-port contract for
-operator-supplied CIDRs.
+operator-supplied CIDRs. `0.0.0.0/0` and `::/0` are rejected.
 
 `networkPolicy.enabled=false` renders no NetworkPolicy objects at all: the
 chart then relies on the cluster's own default policy, which may be allow-all.

@@ -199,11 +199,46 @@ func TestRequireImportedBootstrapSecret(t *testing.T) {
 		assert.ErrorContains(t, err, "read managed bootstrap Secret")
 	})
 
-	t.Run("existing Secret is accepted", func(t *testing.T) {
+	t.Run("existing raw cert and key import is accepted", func(t *testing.T) {
 		client := fake.NewSimpleClientset(&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: secret, Namespace: ns},
 			Data:       map[string][]byte{"ca.crt": []byte("cert"), "ca.key": []byte("key")},
 		})
 		assert.NilError(t, requireImportedBootstrapSecret(context.Background(), client, ns, secret))
+	})
+
+	t.Run("structured dual-trust import is accepted", func(t *testing.T) {
+		client := fake.NewSimpleClientset(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: secret, Namespace: ns},
+			Data: map[string][]byte{
+				"keyring.json":  []byte(`{"keys":[],"term":1}`),
+				"ca-bundle.crt": []byte("legacy+new"),
+				"generation":    []byte("3"),
+			},
+		})
+		assert.NilError(t, requireImportedBootstrapSecret(context.Background(), client, ns, secret))
+	})
+
+	t.Run("empty or partial Secret fails closed", func(t *testing.T) {
+		cases := map[string]map[string][]byte{
+			"no data":                nil,
+			"empty keyring":          {"keyring.json": nil, "ca-bundle.crt": []byte("bundle")},
+			"keyring without bundle": {"keyring.json": []byte(`{"keys":[]}`)},
+			"bundle without keyring": {"ca-bundle.crt": []byte("bundle")},
+			"cert without key":       {"ca.crt": []byte("cert")},
+			"key without cert":       {"ca.key": []byte("key")},
+			"unrelated data":         {"cluster-id": []byte("id")},
+		}
+		for name, data := range cases {
+			t.Run(name, func(t *testing.T) {
+				client := fake.NewSimpleClientset(&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secret, Namespace: ns},
+					Data:       data,
+				})
+				err := requireImportedBootstrapSecret(context.Background(), client, ns, secret)
+				assert.Assert(t, err != nil, "a %s Secret must be rejected", name)
+				assert.ErrorContains(t, err, "scripts/import-raft-bootstrap-secret.sh")
+			})
+		}
 	})
 }

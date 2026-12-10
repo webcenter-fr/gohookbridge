@@ -198,26 +198,32 @@ Single-node recovery is reserved for *pre-existing* quorum loss: if the survivor
 #### NetworkPolicy and server egress
 
 The server calls the Kubernetes API at startup (live desired peers, managed
-bootstrap Secret, generation store) and at runtime, so it needs egress to the
-API on TCP 443. With `networkPolicy.enabled=true` the chart renders the
-complete server egress allow-list: DNS (UDP/TCP 53), the API endpoint on TCP
-443, and the same release's server Pods on the Raft, NATS cluster, and internal
-HTTP ports. The API endpoint is resolved with Helm's `lookup` of the
-`default/kubernetes` Service, so a normal `helm install`/`upgrade` works with no
-extra values.
+bootstrap Secret, generation store) and at runtime, so the server needs egress
+to the API. With `networkPolicy.enabled=true` the chart renders the complete
+server egress allow-list: DNS (UDP/TCP 53), every Kubernetes API
+frontend/backend address on its own TCP port, and the same release's server
+Pods on the Raft, NATS cluster, and internal HTTP ports. The API pairs come
+from **both** the `default/kubernetes` Service ClusterIPs/ports and the
+EndpointSlice addresses labelled `kubernetes.io/service-name=kubernetes`/ports,
+because CNIs such as kube-router evaluate egress after DNAT. A normal
+`helm install`/`upgrade` with permission to read the Service and list
+EndpointSlices works with no extra values.
 
 Offline renderers have no lookup result. If you use `helm template`, Argo CD,
-or `helm install --dry-run=client` with NetworkPolicy enabled, set the API
-Service ClusterIP explicitly (comma-separate a dual-stack pair):
+or `helm install --dry-run=client` with NetworkPolicy enabled, supply the
+complete frontend+backend list explicitly:
 
 ```shell
 helm template gohookbridge ./helm/gohookbridge \
   --set networkPolicy.enabled=true \
-  --set networkPolicy.kubernetesApiCIDR=10.43.0.1
+  --set-json 'networkPolicy.kubernetesApiEndpoints=[{"address":"10.43.0.1","port":443},{"address":"192.168.0.1","port":6443}]'
 ```
 
+Each entry is one literal host address and one TCP port; IPv4 renders `/32`,
+IPv6 `/128`. A non-empty list is the complete rule set and disables lookup.
 Without either source the render fails closed instead of widening egress to
-`0.0.0.0/0`.
+`0.0.0.0/0` or a service-wide CIDR. `networkPolicy.kubernetesApiCIDR` is no
+longer supported and fails with a migration message.
 
 External integrations stay opt-in. Add the OIDC provider (discovery, JWKS,
 token, userinfo) or any other outbound endpoint to
@@ -226,7 +232,12 @@ token, userinfo) or any other outbound endpoint to
 ```yaml
 networkPolicy:
   enabled: true
-  kubernetesApiCIDR: ""          # empty = lookup; set for offline renders
+  # Empty = lookup both the Service and the label-selected EndpointSlice.
+  kubernetesApiEndpoints:
+    - address: 10.43.0.1    # default/kubernetes ClusterIP (pre-DNAT)
+      port: 443
+    - address: 192.168.0.1  # real API endpoint (post-DNAT)
+      port: 6443
   serverEgressCIDRs:
     - 203.0.113.0/24             # e.g. an OIDC provider or outbound API
 ```
