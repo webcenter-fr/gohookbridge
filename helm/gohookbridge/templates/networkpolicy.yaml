@@ -124,7 +124,9 @@ spec:
       port: {{ .Values.networkPolicy.dnsPort }}
   # Kubernetes API server (ClusterIP of the default/kubernetes Service). The
   # endpoint is a host route on 443 only; it is resolved with lookup or pinned
-  # through networkPolicy.kubernetesApiCIDR (see _helpers.tpl).
+  # through networkPolicy.kubernetesApiCIDR (see _helpers.tpl). No server pod
+  # means no API client, so a client/proxy-only release needs no rule.
+  {{- if .Values.server.enabled }}
   - to:
     {{- range (splitList " " (include "gohookbridge.kubernetesApiCIDRs" .)) }}
     - ipBlock:
@@ -133,9 +135,11 @@ spec:
     ports:
     - protocol: TCP
       port: 443
+  {{- end }}
   # Same-release server peers: Raft transport, NATS cluster route, and the
   # leader-forwarding HTTP path. Peer hosts are pod FQDNs, so a podSelector is
   # exact and survives IP churn.
+  {{- if .Values.server.enabled }}
   - to:
     - podSelector:
         matchLabels:
@@ -148,6 +152,7 @@ spec:
       port: {{ .Values.server.natsClusterPort }}
     - protocol: TCP
       port: {{ .Values.server.port }}
+  {{- end }}
     {{- range .Values.networkPolicy.serverEgressCIDRs }}
   - to:
     - ipBlock:

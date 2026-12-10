@@ -247,6 +247,17 @@ func TestServerEgressNetworkPolicy(t *testing.T) {
 		assert.Assert(t, strings.Contains(stderr, "default/kubernetes"),
 			"stderr must explain the missing lookup:\n%s", stderr)
 	})
+
+	t.Run("a release without a server needs no API rule", func(t *testing.T) {
+		objects := renderObjects(t, chartPath,
+			"--set", "networkPolicy.enabled=true",
+			"--set", "server.enabled=false",
+		)
+		policy := findObject(t, objects, "NetworkPolicy", "gohookbridge-gohookbridge-allow-server-egress")
+		rules := asSlice(t, asMap(t, policy["spec"])["egress"])
+		assert.Equal(t, len(rules), 1, "a release without a server only needs the DNS rule")
+		assert.Equal(t, len(allIPBlockCIDRs(t, rules)), 0, "no ipBlock rule is rendered without a server")
+	})
 }
 
 // F06: private ingress without an internal LB or allowlist fails the render.
