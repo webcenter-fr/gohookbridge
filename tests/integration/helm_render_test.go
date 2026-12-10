@@ -760,6 +760,7 @@ func TestManualCertMode(t *testing.T) {
 	assert.Assert(t, argValue(args, "--raft-tls-cert") == "/etc/gohookbridge/tls/tls.crt")
 	assert.Assert(t, argValue(args, "--raft-tls-key") == "/etc/gohookbridge/tls/tls.key")
 	assert.Assert(t, argValue(args, "--raft-tls-keyring-rotation") == "false", "manual mode must force rotation off")
+	assert.Assert(t, argValue(args, "--raft-tls-keyring-rotation-gate") == "off", "manual mode must force the operator gate off")
 	assert.Assert(t, argValue(args, "--raft-tls-pki-mode") == "shared-ca")
 
 	mounts := asSlice(t, container["volumeMounts"])
@@ -768,6 +769,45 @@ func TestManualCertMode(t *testing.T) {
 	podSpec := asMap(t, asMap(t, stsSpec["template"])["spec"])
 	volumes := asSlice(t, podSpec["volumes"])
 	assert.Assert(t, hasVolume(t, volumes, "server-tls", "gohookbridge-gohookbridge-server-tls-nodes"))
+}
+
+// TestRaftKeyringRotationGate proves the operator gate value is rendered as an
+// explicit argument in every mode and that the schema rejects unknown phases.
+func TestRaftKeyringRotationGate(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("the helm binary is not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	assert.NilError(t, err)
+	chartPath := filepath.Join(repoRoot, "helm", "gohookbridge")
+
+	for _, phase := range []string{"off", "staged", "active-dual", "prune"} {
+		t.Run(phase, func(t *testing.T) {
+			objects := renderObjects(t, chartPath, "--set", "server.raft.tls.keyringRotationGate="+phase)
+			sts := findObject(t, objects, "StatefulSet", "gohookbridge-gohookbridge-server")
+			args := stringSlice(t, serverContainer(t, sts)["args"])
+			assert.Equal(t, argValue(args, "--raft-tls-keyring-rotation-gate"), phase)
+			assert.Equal(t, argValue(args, "--raft-tls-keyring-rotation"), "true", "in-band rotation stays enabled")
+		})
+	}
+
+	t.Run("manual forces off", func(t *testing.T) {
+		objects := renderObjects(t, chartPath,
+			"--set", "server.raft.tls.mode=manual",
+			"--set", "server.raft.tls.pkiMode=shared-ca",
+			"--set", "server.raft.tls.keyringRotationGate=prune",
+		)
+		sts := findObject(t, objects, "StatefulSet", "gohookbridge-gohookbridge-server")
+		args := stringSlice(t, serverContainer(t, sts)["args"])
+		assert.Equal(t, argValue(args, "--raft-tls-keyring-rotation-gate"), "off")
+		assert.Equal(t, argValue(args, "--raft-tls-keyring-rotation"), "false")
+	})
+
+	t.Run("schema rejects unknown phase", func(t *testing.T) {
+		_, stderr, err := runHelmTemplateOut(t, chartPath, "--set", "server.raft.tls.keyringRotationGate=stable")
+		assert.Assert(t, err != nil, "an unknown gate must fail schema validation")
+		assert.Assert(t, strings.Contains(stderr, "keyringRotationGate"), "the error must name the value:\n%s", stderr)
+	})
 }
 
 // TestManagedRaftDefaults decodes the rendered YAML and asserts every lifecycle
@@ -796,6 +836,7 @@ func TestManagedRaftDefaults(t *testing.T) {
 	assert.Assert(t, hasArg(args, "--raft-tls-enabled"))
 	assert.Assert(t, argValue(args, "--raft-tls-pki-mode") == "self-signed")
 	assert.Assert(t, argValue(args, "--raft-tls-keyring-rotation") == "true")
+	assert.Assert(t, argValue(args, "--raft-tls-keyring-rotation-gate") == "off", "the gate defaults to off for existing deployments")
 	assert.Assert(t, argValue(args, "--raft-termination-grace-period") == "60s")
 	assert.Assert(t, argValue(args, "--raft-tls-ca-secret") == "gohookbridge-gohookbridge-server-raft-keyring")
 	assert.Assert(t, argValue(args, "--at-rest-key-file") == "/etc/gohookbridge/kek/key.json")

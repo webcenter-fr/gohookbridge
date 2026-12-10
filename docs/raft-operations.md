@@ -298,6 +298,138 @@ operational advice:
    `pkiMode=self-signed` one pod at a time and verify every rotation phase plus
    another scale-down/up cycle.
 
+## Dual-trust migration phase gate
+
+`go-raft v1.1.2` already holds the installation gate (`Node.KeyringInstalled`)
+and the rotator runs `RotateOnce` + `CheckCommitted` on every
+`--raft-tls-rotation-check-interval` tick (30s). With rotation enabled, STAGED →
+ACTIVE_DUAL → prune would otherwise complete automatically within a tick or two.
+The migration must stop at explicit evidence points, so the server adds a
+durable operator phase gate on top of that installation gate.
+
+| `server.raft.tls.keyringRotationGate` | `--raft-tls-keyring-rotation-gate` | Behaviour |
+|---|---|---|
+| `off` (default) | `off` | Normal automatic rotation; no wrapper is installed. Every existing deployment keeps today's behaviour. |
+| `staged` | `staged` | Hold at STAGED: activation and prune are withheld. |
+| `active-dual` | `active-dual` | Activation is allowed; prune is withheld. |
+| `prune` | `prune` | Activation and prune are allowed. |
+
+**Composition is an AND.** `NodeOptions.ConfigureRotator` wraps the upstream
+`RotatorConfig.Gate` (the `Node` installation gate) instead of replacing it:
+`allowed = phaseAllows(currentPhase) && installationGate.KeyringInstalled(kr, digest)`.
+A withheld phase returns `false` without calling the delegate; an allowed phase
+passes the exact keyring and digest to the delegate and returns its result
+unchanged. Therefore the most permissive phase (`prune`) still cannot grant a
+transition that is missing a local/remote install acknowledgement or echo. The
+gate never fabricates, normalizes, or edits a keyring or digest.
+
+`manual` TLS mode (`--raft-tls-ca-cert` / `--raft-tls-cert` / `--raft-tls-key`)
+has no in-band keyring: the chart renders rotation `false` and the gate `off`,
+and the server fails startup if manual TLS is combined with any other gate
+value. `keyringRotation=false` means no FSM seed and no transition even when a
+gate value is present. An unknown or empty gate value fails startup with an
+actionable error; an unknown keyring phase is denied (fail closed).
+
+### Persistence, change, and restart semantics
+
+The phase is a StatefulSet container argument rendered from the Helm values. It
+is stored in the Helm release Secret and in the StatefulSet/Pod spec, so it
+survives individual Pod restarts, a full StatefulSet recreation, and node
+replacement. It is not stored on a PVC and is not a ConfigMap/annotation; there
+is exactly one source of truth per rollout.
+
+Changing it is a normal `helm upgrade` with
+`--set server.raft.tls.keyringRotationGate=<phase>` followed by the StatefulSet
+rollout. It is **not** live-reloaded: a running process observes the value it
+started with. During a rolling change, a leader still running the older value
+can only hold (it cannot skip ahead to a later phase). All pods must run the same
+value before a transition is expected; never edit the managed Secret, keyring
+JSON, or digests to force a phase. The rendered argument is observable with:
+
+```shell
+kubectl -n gohookbridge get statefulset gohookbridge-server \
+  -o jsonpath='{range .spec.template.spec.containers[?(@.name=="server")]}{.args}{"\n"}{end}' \
+  | tr ' ' '\n' | grep -A1 raft-tls-keyring-rotation-gate
+```
+
+Per-node observed state is available read-only from `GET /api/raft/status`
+(`keyring.phase`, `term`, `applied_index`, `digest`, `active_key_id`,
+`presentation_key_id`, `key_count`, `install_error`).
+
+### Hold points and required evidence
+
+- **P4 `staged`:** commit/normalize the imported STAGED keyring `(T1,I1,D1)`,
+  then hold. Every configured voter must report the same tuple with
+  `phase=staged`, two keys, the legacy trust-only key active, the new full key
+  presenting, no install/recovery error, and a positive legacy-leaf handshake.
+- **P5 `active-dual`:** only after activation approval and exact `(T1,I1,D1)`,
+  allow activation to `(T2,I2,D2)`, then hold. Require two keys, the new key
+  active and presenting, both bundle anchors, converged tuples, and a positive
+  legacy-leaf handshake.
+- **P6 `prune`:** only after the explicit owner prune approval, exact
+  `(T2,I2,D2)`, zero gate blockers, all voters reachable, and consistent
+  backups, allow prune to `(T3,I3,D3)`. Require one new full key, a new-only
+  bundle, and rejection of the preserved legacy leaf.
+- **P7 `off`:** return to ordinary automatic rotation after the final
+  validation.
+
+**Prune is the point of no return for ordinary old-leaf rollback.** Before
+prune, rollback is allowed only into the same v1.1.2-based build (for example
+`manual` + `shared-ca` + rotation `false` + gate `off`), retaining dual trust and
+the original leaf files. Never roll back to v1.0.0/v1.1.1, restore legacy-only
+trust while a managed/new-leaf pod remains, edit FSM/Secret digests, or delete
+PVCs.
+
+### Cluster identity
+
+Adopt the managed cluster ID deterministically from the legacy CA certificate:
+
+```shell
+CLUSTER_ID=$(sha256sum ./offline/legacy-ca.pem | cut -c1-32)
+```
+
+This is `sha256(legacy-ca.pem)[:32]` as lowercase hex. It is reproducible from
+the public legacy certificate, so the adopted identity can be re-derived and
+audited without reading a Secret or a random UUID. Record it once, reuse it for
+the import and every resume, and never change it.
+
+### KEK and backup cautions
+
+Keep the shared KEK out of rotation for the whole migration and pin
+`encryption.kek.existingSecret`. The new managed CA private key is sealed with
+that KEK in `keyring.json`; during STAGED `ca.key` is empty, and from
+ACTIVE_DUAL onward the published managed Secret contains the active CA key. A
+managed Secret backup is therefore sensitive even when an early copy shows an
+empty `ca.key`. Back up the KEK and the managed Secret separately, test unseal
+before every rollout, and never print Secret data, keyring JSON, tokens, or KEK
+material. A post-prune disaster recovery requires consistent pre-prune PVC/FSM
+snapshots plus the matching Secret/KEK; restoring only Secret YAML is not
+sufficient.
+
+### Read-only phase verifier
+
+`tests/integration/raft_dual_trust_e2e_test.go` reports and asserts the live
+state without changing values, Secrets, membership, or Pods. It reads each
+voter's authenticated status, asserts the keyring tuple and cross-node
+convergence, then performs a fresh TLS handshake for every ordered
+source→destination pair on Raft `:6001`, NATS cluster `:6222`, and internal
+HTTPS `:3333` using the source Pod's current leaf. A preserved legacy leaf must
+be accepted while the anchor exists and rejected after prune. Run it where Pod
+IPs are routable (in-cluster Job or the cluster node):
+
+```shell
+RAFT_K8S_E2E=1 \
+RAFT_DUAL_TRUST_PHASE=staged \        # report | staged | active-dual | post-prune
+RAFT_DUAL_TRUST_LEGACY_SECRET=gohookbridge-server-tls-nodes \
+RAFT_E2E_ADMIN_PASSWORD=... \
+  go test -tags e2e -v -timeout 20m \
+  -run TestRaftDualTrustPhaseVerifierE2E ./tests/integration
+```
+
+`post-prune` requires the preserved legacy leaf so rejection is proven; retire
+the old manual Secrets only after P7 and a separate owner approval. The
+canonical `raft-lifecycle` gate runs the same verifier in `report` mode.
+
 ## Downgrade / rollback
 
 - Roll back only from Ready, converged, single-key SharedCA with current

@@ -139,6 +139,10 @@
                 "keyringRotation": {
                   "type": "boolean"
                 },
+                "keyringRotationGate": {
+                  "type": "string",
+                  "enum": ["off", "staged", "active-dual", "prune"]
+                },
                 "rotationPeriod": {
                   "type": "string"
                 },

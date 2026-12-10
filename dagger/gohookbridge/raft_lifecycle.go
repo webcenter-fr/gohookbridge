@@ -270,6 +270,10 @@ rules:
   resources: ["pods/exec"]
   verbs: ["create"]
 - apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["gohookbridge-server-raft-keyring", "gohookbridge-gohookbridge-server-raft-keyring", "gohookbridge-server-tls-nodes"]
+  verbs: ["get"]
+- apiGroups: [""]
   resources: ["persistentvolumeclaims"]
   verbs: ["get", "list"]
 ---
@@ -304,7 +308,7 @@ spec:
       containers:
       - name: e2e
         image: %s
-        command: ["/e2e", "-test.v", "-test.timeout", "25m", "-test.run", "TestRaft(StatefulSetLifecycle|ParallelColdStart|ExistingPodContainerRestart)E2E"]
+        command: ["/e2e", "-test.v", "-test.timeout", "25m", "-test.run", "TestRaft(StatefulSetLifecycle|ParallelColdStart|ExistingPodContainerRestart|DualTrustPhaseVerifier)E2E"]
         env:
         - name: RAFT_K8S_E2E
           value: "1"
@@ -375,6 +379,8 @@ rules:
   resources: ["pods/exec"]
   verbs: ["create"]
 - apiGroups: [""]
+  resources: ["secrets"]
+  - apiGroups: [""]
   resources: ["persistentvolumeclaims"]
   verbs: ["get", "list"]
 ---

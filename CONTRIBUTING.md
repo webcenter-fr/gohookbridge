@@ -379,6 +379,15 @@ fencing, and single-replica recovery are provided by
   (`--raft-tls-ca-cert`/`--raft-tls-cert`/`--raft-tls-key`) remain a
   compatibility mode: SharedCA only, `--raft-tls-keyring-rotation=false`, and
   hot-reloaded PEM files via `transport.FileWatcher`.
+- **Migration phase gate** — `--raft-tls-keyring-rotation-gate`
+  (`off|staged|active-dual|prune`, default `off`) wraps the upstream
+  installation gate through `NodeOptions.ConfigureRotator`; it can only
+  withhold a transition, never grant one. It is rendered from
+  `server.raft.tls.keyringRotationGate`, so a change is a rollout, not a live
+  reload. Manual mode requires `off`. `internal/repository/rotation_gate.go`
+  holds the composition and is covered by
+  `TestOperatorPhaseGate*`/`TestRotationGateHoldsPhases`; the read-only live
+  verifier is `TestRaftDualTrustPhaseVerifierE2E` (`RAFT_DUAL_TRUST_PHASE=report|staged|active-dual|post-prune`).
 - **Termination** — `preStop` sends `SIGTERM` only by default. The process
   performs a bounded `DrainForShutdown` within
   `--raft-termination-grace-period` minus 10s of HTTP/cleanup reserve. The
@@ -430,6 +439,7 @@ New server flags (all optional; single-node local dev needs none):
 | `--raft-tls-ca-validity` | `262800h` | managed CA validity (goca caps at 10 years) |
 | `--raft-tls-safety-margin` | `168h` | leaf re-issue margin, shorter than leaf validity |
 | `--raft-tls-keyring-rotation` | auto | true for managed, false for manual certs |
+| `--raft-tls-keyring-rotation-gate` | `off` | migration hold point (`off`/`staged`/`active-dual`/`prune`); only withholds transitions |
 | `--raft-tls-rotation-period` | `24h` | in-band rotation cadence |
 | `--raft-tls-rotation-check-interval` | `30s` | rotation due check, ≤ period |
 | `--raft-tls-reload-poll-interval` | `5s` | manual PEM hot-reload poll |

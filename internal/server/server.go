@@ -257,6 +257,12 @@ func NewServer(c *cli.Context) (*Server, error) {
 		value := c.Bool("raft-tls-keyring-rotation")
 		keyringRotation = &value
 	}
+	// Parse (never default) the operator phase so an empty or misspelled value
+	// fails startup instead of silently allowing an irreversible prune.
+	rotationGate, err := repository.ParseRotationGatePhase(c.String("raft-tls-keyring-rotation-gate"))
+	if err != nil {
+		return nil, err
+	}
 
 	// One clientset, shared by the managed provider, generation store, replica
 	// reader, and desired-peer resolver. StatefulSet lifecycle must fail closed
@@ -299,6 +305,9 @@ func NewServer(c *cli.Context) (*Server, error) {
 	}
 
 	manualTLS := c.String("raft-tls-ca-cert") != "" || c.String("raft-tls-cert") != "" || c.String("raft-tls-key") != ""
+	if manualTLS && rotationGate != repository.RotationGateOff {
+		return nil, fmt.Errorf("--raft-tls-keyring-rotation-gate=%q is incompatible with manual TLS: manual mode requires %q", rotationGate, repository.RotationGateOff)
+	}
 	if statefulSetMode && manualTLS {
 		if err := requireImportedBootstrapSecret(ctx, clientset, namespace, c.String("raft-tls-ca-secret")); err != nil {
 			return nil, err
@@ -365,6 +374,7 @@ func NewServer(c *cli.Context) (*Server, error) {
 		TLSClientAuthSet:         true,
 		TLSSecretPollTimeout:     leaderWaitTimeout,
 		TLSKeyringRotation:       keyringRotation,
+		TLSKeyringRotationGate:   rotationGate,
 		TLSRotationPeriod:        c.Duration("raft-tls-rotation-period"),
 		TLSRotationCheckInterval: c.Duration("raft-tls-rotation-check-interval"),
 		TLSReloadPollInterval:    c.Duration("raft-tls-reload-poll-interval"),

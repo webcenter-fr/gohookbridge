@@ -83,6 +83,12 @@ server:
       # In-band keyring rotation. Migration values MUST pin false explicitly;
       # manual mode always renders false.
       keyringRotation: true
+      # Operator approval gate for in-band rotation: off | staged | active-dual
+      # | prune. It wraps (never replaces) the installation gate and can only
+      # withhold transitions: staged holds before activation, active-dual holds
+      # before prune, prune allows both, off is normal operation. Manual mode
+      # always renders off. A change requires a StatefulSet rollout.
+      keyringRotationGate: "off"
       rotationPeriod: "24h"
       rotationCheckInterval: "30s"
       reloadPollInterval: "5s"

@@ -42,6 +42,15 @@ const (
 	e2eScaleUpTimeout = 10 * time.Minute
 )
 
+// e2eAdminPasswordValue allows a live (for example `home`) run to override the
+// Dagger-only default. The value is never logged.
+func e2eAdminPasswordValue() string {
+	if value := os.Getenv("RAFT_E2E_ADMIN_PASSWORD"); value != "" {
+		return value
+	}
+	return e2eAdminPassword
+}
+
 type e2eCluster struct {
 	t          *testing.T
 	client     kubernetes.Interface
@@ -68,18 +77,19 @@ type raftConfigStatus struct {
 }
 
 type raftStatus struct {
-	NodeID            string           `json:"node_id"`
-	ClusterID         string           `json:"cluster_id"`
-	Ready             bool             `json:"ready"`
-	DesiredReplicas   int              `json:"desired_replicas"`
-	DesiredGeneration int64            `json:"desired_generation"`
-	LeaderID          string           `json:"leader_id"`
-	Term              uint64           `json:"term"`
-	AppliedIndex      uint64           `json:"applied_index"`
-	CommittedIndex    uint64           `json:"committed_index"`
-	LastIndex         uint64           `json:"last_index"`
-	LatestConfig      raftConfigStatus `json:"latest_config"`
-	CommittedConfig   raftConfigStatus `json:"committed_config"`
+	NodeID            string            `json:"node_id"`
+	ClusterID         string            `json:"cluster_id"`
+	Ready             bool              `json:"ready"`
+	DesiredReplicas   int               `json:"desired_replicas"`
+	DesiredGeneration int64             `json:"desired_generation"`
+	LeaderID          string            `json:"leader_id"`
+	Term              uint64            `json:"term"`
+	AppliedIndex      uint64            `json:"applied_index"`
+	CommittedIndex    uint64            `json:"committed_index"`
+	LastIndex         uint64            `json:"last_index"`
+	LatestConfig      raftConfigStatus  `json:"latest_config"`
+	CommittedConfig   raftConfigStatus  `json:"committed_config"`
+	Keyring           raftKeyringStatus `json:"keyring"`
 	Members           []struct {
 		ID       string `json:"id"`
 		Address  string `json:"address"`
@@ -963,7 +973,7 @@ func (c *e2eCluster) insecureClient() *http.Client {
 // transport failures only.
 func (c *e2eCluster) login(ctx context.Context, base string) (*http.Client, error) {
 	client := c.insecureClient()
-	body, err := json.Marshal(map[string]string{"username": e2eAdminUser, "password": e2eAdminPassword})
+	body, err := json.Marshal(map[string]string{"username": e2eAdminUser, "password": e2eAdminPasswordValue()})
 	if err != nil {
 		return nil, err
 	}

@@ -197,6 +197,10 @@ per-pod PVCs, and a headless Service. Key values:
 - `server.auth.oidc.providers` — OIDC providers seeded at first boot
   (`client_secret` via `client_secret_ref`)
 - `server.storage.size` — per-pod Raft data PVC size
+- `server.raft.tls.keyringRotationGate` — managed dual-trust migration hold
+  point (`off` by default; `staged` / `active-dual` / `prune` only withhold
+  transitions and never bypass the installation gate; see
+  [docs/raft-operations.md](docs/raft-operations.md))
 - `client.channelURL` / `client.targetURL` — client forwarding source/target
 
 At least one auth provider must remain enabled: setting
@@ -543,6 +547,7 @@ Channels with `access_mode: token` require an access token on `POST /{channel}` 
 | `--raft-tls-ca-validity` | `262800h` | Managed CA validity (goca caps at 10 years) |
 | `--raft-tls-safety-margin` | `168h` | Leaf re-issue margin; shorter than leaf validity |
 | `--raft-tls-keyring-rotation` | auto | True for managed TLS, false for manual certificates |
+| `--raft-tls-keyring-rotation-gate` | `off` | Operator phase gate: `off`, `staged`, `active-dual`, or `prune`; held phases only withhold transitions (see [docs/raft-operations.md](docs/raft-operations.md)) |
 | `--raft-tls-rotation-period` | `24h` | In-band keyring rotation cadence |
 | `--raft-tls-rotation-check-interval` | `30s` | Rotation due check; no greater than the period |
 | `--raft-tls-reload-poll-interval` | `5s` | Manual PEM hot-reload poll |

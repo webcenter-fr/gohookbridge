@@ -141,8 +141,11 @@ spec:
         - --raft-tls-key
         - /etc/gohookbridge/tls/tls.key
         - --raft-tls-keyring-rotation=false
+        - --raft-tls-keyring-rotation-gate=off
         {{- else }}
         - --raft-tls-keyring-rotation={{ .Values.server.raft.tls.keyringRotation }}
+        - --raft-tls-keyring-rotation-gate
+        - {{ .Values.server.raft.tls.keyringRotationGate | default "off" | quote }}
         {{- end }}
         {{- end }}
         {{- if .Values.server.raft.recoveryMode }}

@@ -499,6 +499,10 @@ Secrets.
 - The Raft data directory (`--raft-dir`) contains all configuration including secrets — protect with filesystem permissions (`0700`)
 - In multi-node clusters, always set the full StatefulSet discovery tuple (`--raft-statefulset-name` / `--raft-headless-service` / `--raft-namespace`); live `spec.replicas` is authoritative. Static `--raft-peers` is only for non-StatefulSet deployments and is rejected together with StatefulSet discovery.
 - The CA Secret (`--raft-tls-ca-secret`) contains the internal CA private key — restrict access with RBAC and do not export it
+- Managed dual-trust migration is held by `--raft-tls-keyring-rotation-gate` (`off` default). `staged`/`active-dual`/`prune` only withhold a transition; they never bypass the local/remote installation gate. The gate is a StatefulSet argument, so changing it requires a rollout. Never force a phase by editing the managed Secret, keyring JSON, or digest. See [docs/raft-operations.md](docs/raft-operations.md).
+- The migration KEK is not rotated. The new managed CA private key is sealed in `keyring.json`; from ACTIVE_DUAL onward the managed Secret also publishes the active CA key. Protect KEK and managed Secret backups as key material even when an early STAGED copy shows an empty `ca.key`.
+- The adopted migration cluster ID is `sha256(legacy-ca.pem)[:32]` (lowercase hex), reproducible from the public legacy CA so it can be re-derived and audited. Never replace it with a random UUID.
+- Prune is the point of no return for ordinary old-leaf rollback: before it, roll back only to the same go-raft v1.1.2-based build with dual trust retained; after it, roll forward on the managed CA or restore consistent pre-prune PVC/FSM snapshots plus the matching Secret/KEK.
 - Managed dead-server reaping never removes a desired member and never acts on an unavailable/unknown desired read. The no-contact threshold is `--raft-desired-peer-reap-after` (0 = `2 × termination_grace_period`); values below `2 ×` grace are rejected, so a recent watch/API hiccup cannot shorten the safety window.
 
 ## NATS Cluster Security

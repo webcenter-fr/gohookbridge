@@ -108,10 +108,11 @@ type RaftConfig struct {
 	TLSClientAuth            bool // used when TLSClientAuthSet is true; otherwise defaults to true
 	TLSClientAuthSet         bool
 	TLSSecretPollTimeout     time.Duration
-	TLSKeyringRotation       *bool         // nil = auto per mode (true when TLSEnabled && !manualTLS; false for manual certs)
-	TLSRotationPeriod        time.Duration // 0 -> 24h via config.ApplyDefaults
-	TLSRotationCheckInterval time.Duration // 0 -> 30s via config.ApplyDefaults
-	TLSReloadPollInterval    time.Duration // 0 -> 5s via config.ApplyDefaults
+	TLSKeyringRotation       *bool             // nil = auto per mode (true when TLSEnabled && !manualTLS; false for manual certs)
+	TLSKeyringRotationGate   RotationGatePhase // empty -> off for internal callers; the server CLI rejects empty
+	TLSRotationPeriod        time.Duration     // 0 -> 24h via config.ApplyDefaults
+	TLSRotationCheckInterval time.Duration     // 0 -> 30s via config.ApplyDefaults
+	TLSReloadPollInterval    time.Duration     // 0 -> 5s via config.ApplyDefaults
 	BootstrapProvider        pki.BootstrapProvider
 	GenerationFencer         goraft.GenerationFencer
 	ReplicaCountAuthorizer   goraft.ReplicaCountAuthorizer
@@ -320,6 +321,22 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 		keyringRotation = *cfg.TLSKeyringRotation
 	}
 
+	// The operator phase gate is an AND on top of the upstream installation
+	// gate. Empty is the internal default for existing Go callers; the server
+	// CLI always parses the flag and rejects an empty or unknown value.
+	gatePhase := RotationGateOff
+	if cfg.TLSKeyringRotationGate != "" {
+		parsed, err := ParseRotationGatePhase(string(cfg.TLSKeyringRotationGate))
+		if err != nil {
+			return nil, err
+		}
+		gatePhase = parsed
+	}
+	if manualTLS && gatePhase != RotationGateOff {
+		return nil, fmt.Errorf("--raft-tls-keyring-rotation-gate=%q is incompatible with manual TLS (--raft-tls-ca-cert/--raft-tls-cert/--raft-tls-key): manual mode requires %q",
+			gatePhase, RotationGateOff)
+	}
+
 	pkiMode := cfg.PKIMode
 	if pkiMode == "" {
 		// Empty mode preserves the historical SharedCA behavior for upgrades;
@@ -427,6 +444,7 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 	}
 
 	cfsm := newCompatFSM(nil)
+	var gateConfigureErr error
 	node, err := goraft.NewNode(context.Background(), &goraftCfg, goraft.NodeOptions{
 		FSM:                    cfsm,
 		Resolver:               cfg.Resolver,
@@ -438,9 +456,17 @@ func NewRaftStore(cfg RaftConfig) (*RaftStore, error) {
 		DesiredPeers:           cfg.DesiredPeers,
 		OnKeyringInstalled:     cfg.OnKeyringInstalled,
 		Metrics:                cfg.Metrics,
+		ConfigureRotator:       rotationGateConfigurator(gatePhase, &gateConfigureErr),
 	})
 	if err != nil {
 		return nil, err
+	}
+	if gateConfigureErr != nil {
+		_ = node.Shutdown()
+		return nil, fmt.Errorf("configure keyring rotation gate: %w", gateConfigureErr)
+	}
+	if gatePhase != RotationGateOff {
+		fmt.Fprintf(os.Stderr, "raft TLS keyring rotation gate: phase=%s (withholds transitions; the installation gate still decides)\n", gatePhase)
 	}
 	cfsm.bindDB(func() *bolt.DB {
 		if node.Storage() == nil {

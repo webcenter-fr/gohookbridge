@@ -195,6 +195,16 @@ Each pod gets its own Raft data volume via `volumeClaimTemplates`. Scaling the S
 
 Single-node recovery is reserved for *pre-existing* quorum loss: if the survivor cannot contact a leader and `spec.replicas == 1` has been confirmed through the Kubernetes API for `--raft-leader-wait-timeout`, it restarts once and forces the configuration to itself with `RecoverCluster` (replicated config is preserved). A recovery bumps a cluster *generation* kept in the raft CA Secret; when the other pods return they notice the new generation, clear their now-stale configuration, and rejoin, so scaling back up re-adds them automatically. The chart grants the server ServiceAccount `get`/`update` on the CA Secret and `get` on its StatefulSet for these checks (`server.raft.tls.enabled`). If the cluster loses quorum while `spec.replicas > 1` (for example two PVCs are deleted at once), delete the PVCs and use `--set server.raft.recoveryMode=true` as described below. Dead **non-desired** servers are reaped after `server.raft.desiredPeerReapAfterSeconds` (0 = `2 × terminationGracePeriodSeconds`, 120s at 60s); a desired pod that is merely unreachable is never reaped.
 
+A managed dual-trust CA migration must hold the automatic rotation at explicit
+evidence points. Set `server.raft.tls.keyringRotationGate` to `staged`,
+`active-dual`, or `prune` for those holds; the default `off` keeps ordinary
+rotation. The gate is rendered as a StatefulSet argument, so a change is applied
+by `helm upgrade` + rollout, never by editing the managed Secret. It only
+withholds a transition and never bypasses the installation gate; prune is the
+point of no return for ordinary old-leaf rollback. Manual TLS mode requires
+`off`. The full runbook, cluster-ID derivation, KEK cautions, and read-only
+verifier are in [docs/raft-operations.md](docs/raft-operations.md).
+
 #### NetworkPolicy and server egress
 
 The server calls the Kubernetes API at startup (live desired peers, managed

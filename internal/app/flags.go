@@ -389,6 +389,12 @@ var ServerFlags = []cli.Flag{
 		Usage:   "Enable in-band keyring rotation (default: auto, true for managed TLS and false for manual certificates)",
 		EnvVars: []string{"GOHOOKBRIDGE_RAFT_TLS_KEYRING_ROTATION"},
 	},
+	&cli.StringFlag{
+		Name:    "raft-tls-keyring-rotation-gate",
+		Usage:   "Operator phase gate for in-band keyring rotation: off, staged, active-dual, or prune (default off; held phases only withhold transitions)",
+		Value:   "off",
+		EnvVars: []string{"GOHOOKBRIDGE_RAFT_TLS_KEYRING_ROTATION_GATE"},
+	},
 	&cli.DurationFlag{
 		Name:    "raft-tls-rotation-period",
 		Usage:   "Interval between in-band keyring rotations",
