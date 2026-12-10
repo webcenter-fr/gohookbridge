@@ -323,6 +323,44 @@ scaling.
 **Do not delete PVCs during an ordinary upgrade or rollback.** A retained PVC is
 the supported rejoin path.
 
+## NetworkPolicy and server egress
+
+The server is a Kubernetes client at startup and at runtime. It reads the live
+`StatefulSet.spec.replicas` before it can join Raft, owns the managed bootstrap
+Secret, reads and bumps the cluster generation stored there, and exposes
+diagnostics. The optional `raft-prestop` helper also lists Pods. Every one of
+those calls targets the Kubernetes API on TCP 443.
+
+With `networkPolicy.enabled=true` the chart is the complete egress allow-list
+for the server pod: any destination not listed is denied, including the API.
+The default rule therefore allows:
+
+- DNS (UDP/TCP 53);
+- the Kubernetes API endpoint on TCP 443;
+- the same release's server Pods on the Raft transport
+  (`server.raftPort`), the embedded NATS cluster route
+  (`server.natsClusterPort`), and the internal HTTP port
+  (`server.port`, used for leader forwarding).
+
+The API endpoint is resolved at render time with Helm's `lookup` of the
+`kubernetes` Service in the `default` namespace, rendered as a host route
+(`/32` IPv4, `/128` IPv6). Offline renderers (`helm template`, Argo CD, and
+`helm install --dry-run=client`) have no lookup result. For those, set
+`networkPolicy.kubernetesApiCIDR` to the API Service ClusterIP (for example
+`10.43.0.1` on k3s or `10.96.0.1` on kubeadm); comma-separate a dual-stack
+pair. Without either source the render fails closed with an actionable message.
+The chart never substitutes `0.0.0.0/0` or the whole service CIDR.
+
+External endpoints remain opt-in through `networkPolicy.serverEgressCIDRs`.
+That is required for OIDC discovery, JWKS refresh, token exchange, and
+userinfo, and for any other outbound integration. Add the narrowest CIDR for
+the provider; the rendered rule keeps the chart's all-port contract for
+operator-supplied CIDRs.
+
+`networkPolicy.enabled=false` renders no NetworkPolicy objects at all: the
+chart then relies on the cluster's own default policy, which may be allow-all.
+Enabling it is recommended for every CNI that enforces NetworkPolicy.
+
 ## Diagnostics
 
 `GET /api/raft/status` (internal listener, `global:read`) returns only:

@@ -1,8 +1,10 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $fullname := include "gohookbridge.fullname" . -}}
 {{- $instance := .Release.Name -}}
-# Default-deny all ingress for this release's pods; egress is unrestricted by
-# default (server egress is narrowed below when CIDRs are configured).
+# Default-deny all ingress for this release's pods. Egress is default-deny only
+# for the pods selected by an Egress policy below (server, client, proxy): a
+# pod selected by any egress rule has all other egress denied. The server rule
+# is therefore the complete allow-list, not an additional narrowing.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -96,7 +98,11 @@ spec:
     - protocol: TCP
       port: {{ .Values.server.natsClusterPort }}
 ---
-# Server egress: DNS always, plus the configured OIDC/target CIDRs.
+# Server egress: DNS, the Kubernetes API endpoint (required for live desired
+# peers, the managed bootstrap Secret, generation fencing, release diagnostics,
+# and the preStop Pod observer), the same release's server peers (Raft, NATS
+# cluster routes, and leader forwarding), plus the configured OIDC/target
+# CIDRs. External endpoints stay opt-in via networkPolicy.serverEgressCIDRs.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -116,6 +122,32 @@ spec:
       port: {{ .Values.networkPolicy.dnsPort }}
     - protocol: TCP
       port: {{ .Values.networkPolicy.dnsPort }}
+  # Kubernetes API server (ClusterIP of the default/kubernetes Service). The
+  # endpoint is a host route on 443 only; it is resolved with lookup or pinned
+  # through networkPolicy.kubernetesApiCIDR (see _helpers.tpl).
+  - to:
+    {{- range (splitList " " (include "gohookbridge.kubernetesApiCIDRs" .)) }}
+    - ipBlock:
+        cidr: {{ . }}
+    {{- end }}
+    ports:
+    - protocol: TCP
+      port: 443
+  # Same-release server peers: Raft transport, NATS cluster route, and the
+  # leader-forwarding HTTP path. Peer hosts are pod FQDNs, so a podSelector is
+  # exact and survives IP churn.
+  - to:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/instance: {{ $instance }}
+          app.kubernetes.io/component: server
+    ports:
+    - protocol: TCP
+      port: {{ .Values.server.raftPort }}
+    - protocol: TCP
+      port: {{ .Values.server.natsClusterPort }}
+    - protocol: TCP
+      port: {{ .Values.server.port }}
     {{- range .Values.networkPolicy.serverEgressCIDRs }}
   - to:
     - ipBlock:

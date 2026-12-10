@@ -81,6 +81,60 @@ cluster change when TLS, PKI mode, KEK, replicas, or grace is invalid.
 {{- end }}
 
 {{/*
+Kubernetes API CIDRs for the server egress policy. Resolution order:
+
+1. networkPolicy.kubernetesApiCIDR (comma-separated to express dual-stack);
+2. Helm lookup of the in-cluster "kubernetes" Service in the default namespace,
+   rendered as a host route (/32 IPv4, /128 IPv6) on TCP 443 only.
+
+An offline render (helm template, Argo CD, helm install --dry-run=client) has
+no lookup result. The chart FAILS CLOSED in that case instead of guessing a
+service CIDR: a wrong guess silently breaks startup on another cluster and a
+service-wide CIDR over-permits. Set networkPolicy.kubernetesApiCIDR explicitly
+for those renderers; it is a single, documented, least-privilege value.
+*/}}
+{{- define "gohookbridge.kubernetesApiCIDRs" -}}
+{{- $cidrs := list -}}
+{{- $explicit := .Values.networkPolicy.kubernetesApiCIDR | default "" -}}
+{{- if $explicit -}}
+  {{- range (splitList "," $explicit) -}}
+    {{- $c := trim . -}}
+    {{- if $c -}}
+      {{- if contains "/" $c -}}
+        {{- $cidrs = append $cidrs $c -}}
+      {{- else if contains ":" $c -}}
+        {{- $cidrs = append $cidrs (printf "%s/128" $c) -}}
+      {{- else -}}
+        {{- $cidrs = append $cidrs (printf "%s/32" $c) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- else -}}
+  {{- with lookup "v1" "Service" "default" "kubernetes" -}}
+    {{- $ips := list -}}
+    {{- with .spec.clusterIP -}}
+      {{- if ne . "None" -}}{{- $ips = append $ips . -}}{{- end -}}
+    {{- end -}}
+    {{- range .spec.clusterIPs -}}
+      {{- if ne . "None" -}}{{- $ips = append $ips . -}}{{- end -}}
+    {{- end -}}
+    {{- range $ips -}}
+      {{- if contains ":" . -}}
+        {{- $cidrs = append $cidrs (printf "%s/128" .) -}}
+      {{- else -}}
+        {{- $cidrs = append $cidrs (printf "%s/32" .) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $cidrs = uniq $cidrs -}}
+{{- if not $cidrs -}}
+  {{- fail "networkPolicy.enabled=true requires the Kubernetes API egress endpoint, but Helm's lookup of the default/kubernetes Service returned no ClusterIP (offline render). Set networkPolicy.kubernetesApiCIDR to the API Service ClusterIP (for example 10.43.0.1). The chart never widens egress to 0.0.0.0/0 or the whole service CIDR." -}}
+{{- end -}}
+{{- join " " $cidrs -}}
+{{- end }}
+
+{{/*
 Raft advertise FQDN for the pod hostname (POD_NAME is expanded by the shell).
 */}}
 {{- define "gohookbridge.raftAdvertise" -}}

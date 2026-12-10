@@ -2,6 +2,9 @@ Gohookbridge installed!
 
 {{- if .Values.server.enabled }}
 Server is listening on port {{ .Values.server.port }}.
+{{- if .Values.networkPolicy.enabled }}
+NetworkPolicy is enabled: server egress is limited to DNS, the Kubernetes API on TCP 443, and same-release server peers. External OIDC/integration endpoints require networkPolicy.serverEgressCIDRs.
+{{- end }}
 {{- if and (not .Values.server.raft.secretCreateGuard.enabled) .Values.serviceAccount.create .Values.server.raft.tls.enabled }}
 WARNING: server.raft.secretCreateGuard.enabled=false leaves the server ServiceAccount's namespace-wide Secret create grant unconstrained. This is not production-supported; any Secret name in the release namespace can be created by that account. Re-enable the guard or install an equivalent ValidatingAdmissionPolicy/binding for the external ServiceAccount.
 {{- end }}

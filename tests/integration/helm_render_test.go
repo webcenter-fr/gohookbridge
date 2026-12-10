@@ -143,11 +143,110 @@ func TestNetworkPolicyRendered(t *testing.T) {
 	assert.NilError(t, err)
 	chartPath := filepath.Join(repoRoot, "helm", "gohookbridge")
 
-	out, stderr, err := runHelmTemplateOut(t, chartPath, "--set", "networkPolicy.enabled=true")
+	out, stderr, err := runHelmTemplateOut(t, chartPath,
+		"--set", "networkPolicy.enabled=true",
+		// Offline renders cannot lookup the API Service; the documented
+		// explicit endpoint is required (see TestServerEgressNetworkPolicy).
+		"--set", "networkPolicy.kubernetesApiCIDR=10.43.0.1",
+	)
 	assert.NilError(t, err, "helm template failed:\n%s", stderr)
 	assert.Assert(t, strings.Contains(out, "kind: NetworkPolicy"), "expected NetworkPolicy resources")
 	assert.Assert(t, strings.Contains(out, "-default-deny"), "expected a default-deny policy")
 	assert.Assert(t, strings.Contains(out, "-allow-peer-server"), "expected a peer allow policy")
+}
+
+// TestServerEgressNetworkPolicy is the regression for the real-cluster
+// rollout failure where every new server pod crash-looped on "read StatefulSet
+// desired replicas ... connection refused": with networkPolicy.enabled=true
+// the server egress policy only allowed DNS, so the Kubernetes API on TCP 443
+// was denied. Decoded YAML proves the complete egress allow-list: DNS, the API
+// host route, the same-release peers (Raft, NATS cluster, leader forwarding),
+// and only opt-in external CIDRs.
+func TestServerEgressNetworkPolicy(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("the helm binary is not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	assert.NilError(t, err)
+	chartPath := filepath.Join(repoRoot, "helm", "gohookbridge")
+
+	egress := func(extraArgs ...string) []any {
+		t.Helper()
+		args := append([]string{
+			"--set", "networkPolicy.enabled=true",
+			"--set", "networkPolicy.kubernetesApiCIDR=10.43.0.1",
+		}, extraArgs...)
+		objects := renderObjects(t, chartPath, args...)
+		policy := findObject(t, objects, "NetworkPolicy", "gohookbridge-gohookbridge-allow-server-egress")
+		assert.DeepEqual(t, stringSlice(t, asMap(t, policy["spec"])["policyTypes"]), []string{"Egress"})
+		return asSlice(t, asMap(t, policy["spec"])["egress"])
+	}
+
+	t.Run("default egress targets DNS, the API, and same-release peers", func(t *testing.T) {
+		rules := egress()
+		assert.Equal(t, len(rules), 3, "the server egress policy must be the complete allow-list")
+
+		dnsRule := asMap(t, rules[0])
+		assert.Assert(t, dnsRule["to"] == nil, "DNS is allowed on port 53 without a destination restriction")
+		ports := rulePorts(t, dnsRule)
+		assert.Assert(t, hasPort(ports, "UDP", 53), "DNS UDP 53 must stay allowed")
+		assert.Assert(t, hasPort(ports, "TCP", 53), "DNS TCP 53 must stay allowed")
+
+		apiRule := asMap(t, rules[1])
+		assert.DeepEqual(t, ipBlockCIDRs(t, apiRule), []string{"10.43.0.1/32"})
+		assert.Equal(t, len(rulePorts(t, apiRule)), 1, "the API rule must be port-scoped")
+		assert.Assert(t, hasPort(rulePorts(t, apiRule), "TCP", 443), "the API must be reachable on TCP 443")
+
+		peerRule := asMap(t, rules[2])
+		to := asSlice(t, peerRule["to"])
+		assert.Equal(t, len(to), 1)
+		matchLabels := asMap(t, asMap(t, asMap(t, to[0])["podSelector"])["matchLabels"])
+		assert.Equal(t, matchLabels["app.kubernetes.io/instance"], "gohookbridge")
+		assert.Equal(t, matchLabels["app.kubernetes.io/component"], "server")
+		peerPorts := rulePorts(t, peerRule)
+		for _, want := range []float64{6001, 6222, 3333} {
+			assert.Assert(t, hasPort(peerPorts, "TCP", want), "same-release peers need TCP %v", want)
+		}
+	})
+
+	t.Run("IPv6 API endpoints become host routes", func(t *testing.T) {
+		rules := egress("--set-string", "networkPolicy.kubernetesApiCIDR=fd00::1")
+		assert.DeepEqual(t, ipBlockCIDRs(t, asMap(t, rules[1])), []string{"fd00::1/128"})
+	})
+
+	t.Run("dual-stack endpoints render one rule per CIDR", func(t *testing.T) {
+		rules := egress("--set-string", `networkPolicy.kubernetesApiCIDR=10.43.0.1\,fd00::1`)
+		assert.DeepEqual(t, ipBlockCIDRs(t, asMap(t, rules[1])), []string{"10.43.0.1/32", "fd00::1/128"})
+	})
+
+	t.Run("serverEgressCIDRs adds opt-in rules and nothing more", func(t *testing.T) {
+		rules := egress("--set", "networkPolicy.serverEgressCIDRs[0]=203.0.113.0/24")
+		assert.Equal(t, len(rules), 4, "one configured CIDR must render exactly one additional rule")
+		extra := asMap(t, rules[3])
+		assert.DeepEqual(t, ipBlockCIDRs(t, extra), []string{"203.0.113.0/24"})
+		assert.Assert(t, extra["ports"] == nil, "an operator-provided external CIDR keeps the all-port contract")
+	})
+
+	t.Run("no wildcard egress is ever rendered", func(t *testing.T) {
+		objects := renderObjects(t, chartPath,
+			"--set", "networkPolicy.enabled=true",
+			"--set", "networkPolicy.kubernetesApiCIDR=10.43.0.1",
+			"--set", "networkPolicy.serverEgressCIDRs[0]=203.0.113.0/24",
+		)
+		rule := findObject(t, objects, "NetworkPolicy", "gohookbridge-gohookbridge-allow-server-egress")
+		for _, cidr := range allIPBlockCIDRs(t, asSlice(t, asMap(t, rule["spec"])["egress"])) {
+			assert.Assert(t, cidr != "0.0.0.0/0" && cidr != "::/0", "egress must never be widened to %q", cidr)
+		}
+	})
+
+	t.Run("offline render fails with the documented message", func(t *testing.T) {
+		_, stderr, err := runHelmTemplateOut(t, chartPath, "--set", "networkPolicy.enabled=true")
+		assert.Assert(t, err != nil, "helm template without a lookup result must fail closed")
+		assert.Assert(t, strings.Contains(stderr, "networkPolicy.kubernetesApiCIDR"),
+			"stderr must name the documented override:\n%s", stderr)
+		assert.Assert(t, strings.Contains(stderr, "default/kubernetes"),
+			"stderr must explain the missing lookup:\n%s", stderr)
+	})
 }
 
 // F06: private ingress without an internal LB or allowlist fails the render.
@@ -868,4 +967,52 @@ func hasVolume(t *testing.T, volumes []any, name, secretName string) bool {
 		return secret != nil && secret["secretName"] == secretName
 	}
 	return false
+}
+
+// rulePorts decodes a NetworkPolicy rule's ports into protocol/number pairs.
+func rulePorts(t *testing.T, rule map[string]any) []map[string]any {
+	t.Helper()
+	raw := asSlice(t, rule["ports"])
+	ports := make([]map[string]any, 0, len(raw))
+	for _, entry := range raw {
+		ports = append(ports, asMap(t, entry))
+	}
+	return ports
+}
+
+func hasPort(ports []map[string]any, protocol string, port float64) bool {
+	for _, entry := range ports {
+		if entry["protocol"] == protocol && entry["port"] == port {
+			return true
+		}
+	}
+	return false
+}
+
+// ipBlockCIDRs returns the ipBlock CIDRs of a rule's `to` peers.
+func ipBlockCIDRs(t *testing.T, rule map[string]any) []string {
+	t.Helper()
+	to := asSlice(t, rule["to"])
+	cidrs := make([]string, 0, len(to))
+	for _, raw := range to {
+		peer := asMap(t, raw)
+		block, ok := peer["ipBlock"].(map[string]any)
+		if !ok {
+			continue
+		}
+		cidr, ok := block["cidr"].(string)
+		assert.Assert(t, ok, "ipBlock cidr must be a string")
+		cidrs = append(cidrs, cidr)
+	}
+	return cidrs
+}
+
+// allIPBlockCIDRs collects every ipBlock CIDR across all egress rules.
+func allIPBlockCIDRs(t *testing.T, rules []any) []string {
+	t.Helper()
+	cidrs := make([]string, 0, len(rules))
+	for _, raw := range rules {
+		cidrs = append(cidrs, ipBlockCIDRs(t, asMap(t, raw))...)
+	}
+	return cidrs
 }

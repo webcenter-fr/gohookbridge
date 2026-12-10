@@ -218,11 +218,27 @@ encryption:
 # NetworkPolicy: default-deny ingress for the release's pods with explicit
 # allow rules. Requires a CNI that enforces NetworkPolicy. Disabled by default
 # so the render stays compatible with clusters that do not support it (F05).
+# When enabled, the server gets a complete egress allow-list: DNS, the
+# Kubernetes API (TCP 443), and its same-release peers (Raft, NATS cluster,
+# leader forwarding). Every other destination is denied unless it is opted in
+# through serverEgressCIDRs.
 networkPolicy:
   enabled: false
   # DNS egress is always allowed when enabled.
   dnsPort: 53
-  # CIDRs the server may reach for OIDC discovery/token and webhook targets.
+  # Kubernetes API endpoint used by the server at startup and runtime (live
+  # desired peers, managed bootstrap Secret, generation fencing, diagnostics,
+  # and the preStop Pod observer). When empty, the chart resolves the
+  # default/kubernetes Service ClusterIP with Helm's lookup and renders a host
+  # route on TCP 443 (/32 IPv4, /128 IPv6). Offline renders (helm template,
+  # Argo CD, helm install --dry-run=client) have no lookup result: set this to
+  # the API Service ClusterIP (comma-separated for dual-stack) or the render
+  # FAILS with an actionable message. It never falls back to 0.0.0.0/0 or the
+  # whole service CIDR.
+  kubernetesApiCIDR: ""             # e.g. 10.43.0.1 (k3s) or 10.96.0.1 (kubeadm)
+  # Additional external CIDRs the server may reach on all ports: OIDC
+  # discovery/JWKS/token/userinfo and any other outbound integration. These
+  # are operator-provided and never opened by default.
   serverEgressCIDRs: []
   # Namespace/pod selectors for the public/internal edge controllers.
   edgeNamespaceSelector: {}

@@ -195,6 +195,45 @@ Each pod gets its own Raft data volume via `volumeClaimTemplates`. Scaling the S
 
 Single-node recovery is reserved for *pre-existing* quorum loss: if the survivor cannot contact a leader and `spec.replicas == 1` has been confirmed through the Kubernetes API for `--raft-leader-wait-timeout`, it restarts once and forces the configuration to itself with `RecoverCluster` (replicated config is preserved). A recovery bumps a cluster *generation* kept in the raft CA Secret; when the other pods return they notice the new generation, clear their now-stale configuration, and rejoin, so scaling back up re-adds them automatically. The chart grants the server ServiceAccount `get`/`update` on the CA Secret and `get` on its StatefulSet for these checks (`server.raft.tls.enabled`). If the cluster loses quorum while `spec.replicas > 1` (for example two PVCs are deleted at once), delete the PVCs and use `--set server.raft.recoveryMode=true` as described below. Dead **non-desired** servers are reaped after `server.raft.desiredPeerReapAfterSeconds` (0 = `2 × terminationGracePeriodSeconds`, 120s at 60s); a desired pod that is merely unreachable is never reaped.
 
+#### NetworkPolicy and server egress
+
+The server calls the Kubernetes API at startup (live desired peers, managed
+bootstrap Secret, generation store) and at runtime, so it needs egress to the
+API on TCP 443. With `networkPolicy.enabled=true` the chart renders the
+complete server egress allow-list: DNS (UDP/TCP 53), the API endpoint on TCP
+443, and the same release's server Pods on the Raft, NATS cluster, and internal
+HTTP ports. The API endpoint is resolved with Helm's `lookup` of the
+`default/kubernetes` Service, so a normal `helm install`/`upgrade` works with no
+extra values.
+
+Offline renderers have no lookup result. If you use `helm template`, Argo CD,
+or `helm install --dry-run=client` with NetworkPolicy enabled, set the API
+Service ClusterIP explicitly (comma-separate a dual-stack pair):
+
+```shell
+helm template gohookbridge ./helm/gohookbridge \
+  --set networkPolicy.enabled=true \
+  --set networkPolicy.kubernetesApiCIDR=10.43.0.1
+```
+
+Without either source the render fails closed instead of widening egress to
+`0.0.0.0/0`.
+
+External integrations stay opt-in. Add the OIDC provider (discovery, JWKS,
+token, userinfo) or any other outbound endpoint to
+`networkPolicy.serverEgressCIDRs`:
+
+```yaml
+networkPolicy:
+  enabled: true
+  kubernetesApiCIDR: ""          # empty = lookup; set for offline renders
+  serverEgressCIDRs:
+    - 203.0.113.0/24             # e.g. an OIDC provider or outbound API
+```
+
+With `networkPolicy.enabled=false` the chart renders no NetworkPolicy at all
+and relies on the cluster default, which may allow all egress.
+
 #### Migrating an existing cluster to DNS discovery
 
 > **Do not scale to zero or delete PVCs to migrate.** That destroys at-rest data

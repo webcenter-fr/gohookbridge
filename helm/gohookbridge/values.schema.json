@@ -190,6 +190,34 @@
           }
         }
       }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "dnsPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "kubernetesApiCIDR": {
+          "type": "string"
+        },
+        "serverEgressCIDRs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "edgeNamespaceSelector": {
+          "type": "object"
+        },
+        "edgePodSelector": {
+          "type": "object"
+        }
+      }
     }
   }
 }
