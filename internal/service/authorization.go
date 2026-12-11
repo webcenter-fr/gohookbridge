@@ -395,7 +395,7 @@ func (s *Service) canAssignRole(ctx context.Context, actor *domain.User, actorGr
 
 // CanAssignRoles reports whether the actor may grant every role in roles, and
 // that the actor's channel scope covers the requested channel scope.
-func (s *Service) CanAssignRoles(ctx context.Context, actor *domain.User, actorGroups []string, roles []string, channelScope string) bool {
+func (s *Service) CanAssignRoles(ctx context.Context, actor *domain.User, actorGroups, roles []string, channelScope string) bool {
 	if actor == nil {
 		return false
 	}

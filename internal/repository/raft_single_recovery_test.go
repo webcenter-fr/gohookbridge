@@ -15,6 +15,13 @@ import (
 	"gotest.tools/v3/assert"
 )
 
+// fixedReplicaAuthorizer is a test ReplicaCountAuthorizer with a fixed answer.
+type fixedReplicaAuthorizer int32
+
+func (f fixedReplicaAuthorizer) Replicas(context.Context) (int32, bool) {
+	return int32(f), true
+}
+
 // seedMultiVoterState writes a 3-voter Raft configuration plus one committed
 // legacy FSM command into dir/nodeID, simulating a cluster that lost two of its
 // three voters (e.g. a StatefulSet scaled from 3 replicas to 1). The legacy
@@ -61,12 +68,13 @@ func TestSingleNodeRecovery_CollapsesToSelfAndPreservesData(t *testing.T) {
 
 	ln := testutil.FreeListener(t)
 	rs, err := NewRaftStore(RaftConfig{
-		Dir:                   dir,
-		NodeID:                "node-a",
-		BindAddr:              testutil.FreeAddrFromListener(t, ln),
-		CustomListener:        ln,
-		PerformanceMultiplier: 0.2,
-		SingleNodeRecovery:    true,
+		Dir:                    dir,
+		NodeID:                 "node-a",
+		BindAddr:               testutil.FreeAddrFromListener(t, ln),
+		CustomListener:         ln,
+		PerformanceMultiplier:  0.2,
+		SingleNodeRecovery:     true,
+		ReplicaCountAuthorizer: fixedReplicaAuthorizer(1),
 	})
 	assert.NilError(t, err)
 	t.Cleanup(func() { _ = rs.Shutdown() })

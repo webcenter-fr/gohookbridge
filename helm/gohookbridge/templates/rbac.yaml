@@ -14,15 +14,33 @@ metadata:
   labels: {{- include "gohookbridge.labels" . | nindent 4 }}
 rules:
 {{- if .Values.server.raft.tls.enabled }}
-# The auto-CA was removed (F14): the server no longer creates or updates
-# Secrets. It only reads its own pre-provisioned node-set Secret and the public
-# CA Secret, scoped by name.
+# The managed SecretBootstrapProvider is the only runtime writer of CA/keyring/
+# identity/bootstrap state, and the generation store may update only the
+# "generation" key. Reads and every update stay scoped to the named managed
+# bootstrap Secret. The create verb is namespace-wide because Kubernetes RBAC
+# cannot name-scope create; it is NOT a name-scoped create grant. The per-release
+# ValidatingAdmissionPolicy/binding in raft-secret-admission.yaml restricts that
+# grant to the exact managed Secret. Upstream's first-boot contract requires the
+# bootstrap node to create this Secret (an existing-but-empty Secret is a fatal
+# recovery-source error, not a claimable state). There is still no delete, no
+# list, and no wildcard verb.
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames:
+  - {{ include "gohookbridge.raftBootstrapSecret" . | quote }}
+  verbs: ["get", "update"]
+{{- if eq .Values.server.raft.tls.mode "manual" }}
+# Manual compatibility mode: the node-set and public CA Secrets are read-only.
 - apiGroups: [""]
   resources: ["secrets"]
   resourceNames:
   - {{ include "gohookbridge.serverTLSNodesSecret" . | quote }}
   - {{ include "gohookbridge.serverTLSCASecret" . | quote }}
   verbs: ["get"]
+{{- end }}
 {{- end }}
 {{- if $oidcRefs }}
 # Read the OIDC client_secret_ref Secrets at bootstrap. Scoped to the
@@ -41,6 +59,13 @@ rules:
   resources: ["statefulsets"]
   resourceNames: ["{{ include "gohookbridge.fullname" . }}-server"]
   verbs: ["get"]
+{{- if gt (int .Values.server.raft.preStopWaitTimeoutSeconds) 0 }}
+# The bounded preStop helper only observes same-release server Pod objects to
+# sequence SIGTERM; it performs no membership or Secret operation.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

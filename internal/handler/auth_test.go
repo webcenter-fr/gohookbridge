@@ -251,13 +251,15 @@ func (m *oidcMock) start() *httptest.Server {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]string{
+			if err := json.NewEncoder(w).Encode(map[string]string{
 				"issuer":                 srv.URL,
 				"authorization_endpoint": srv.URL + "/auth",
 				"token_endpoint":         srv.URL + "/token",
 				"userinfo_endpoint":      srv.URL + "/userinfo",
 				"jwks_uri":               srv.URL + "/keys",
-			})
+			}); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
 		case "/keys":
 			oidcSrv.ServeHTTP(w, r)
 		case "/token":
@@ -266,13 +268,17 @@ func (m *oidcMock) start() *httptest.Server {
 			if m.tokenFn != nil {
 				resp = m.tokenFn()
 			}
-			_ = json.NewEncoder(w).Encode(resp)
+			if err := json.NewEncoder(w).Encode(resp); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
 		case "/userinfo":
 			if m.onUserinfo != nil {
 				m.onUserinfo()
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(m.userinfo)
+			if err := json.NewEncoder(w).Encode(m.userinfo); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
 		default:
 			http.Error(w, "not found", http.StatusNotFound)
 		}
@@ -682,7 +688,9 @@ func TestFullProtectedFlow(t *testing.T) {
 					encoded, _ := service.EncodeSession(token, secret)
 					setSessionCookie(w, encoded, true)
 					w.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+					if err := json.NewEncoder(w).Encode(map[string]bool{"ok": true}); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+					}
 					return
 				}
 			}

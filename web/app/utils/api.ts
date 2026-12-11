@@ -95,6 +95,63 @@ export interface ChannelRoleMapping {
   role: string
 }
 
+export interface RaftMemberStatus {
+  id: string
+  address: string
+  suffrage: string
+}
+
+export interface RaftKeyringStatus {
+  enabled: boolean
+  term: number
+  applied_index: number
+  digest?: string
+  active_key_id?: string
+  presentation_key_id?: string
+  phase?: string
+  key_count: number
+  install_error?: string
+  recovery_read_error?: string
+}
+
+export interface RaftDrainStatus {
+  draining: boolean
+  mode?: string
+  last_error?: string
+  removed: boolean
+  tombstone_present: boolean
+}
+
+export interface RaftConfigView {
+  available: boolean
+  source?: string
+  index: number
+  self_present: boolean
+  members: RaftMemberStatus[]
+  error?: string
+}
+
+export interface RaftStatus {
+  node_id: string
+  cluster_id: string
+  generation: number
+  ready: boolean
+  members: RaftMemberStatus[]
+  last_index: number
+  latest_config?: RaftConfigView
+  committed_config?: RaftConfigView
+  desired_replicas: number
+  desired_generation: number
+  last_desired_read_at?: string
+  desired_read_error?: string
+  leader_id?: string
+  leader_address?: string
+  applied_index: number
+  committed_index: number
+  keyring: RaftKeyringStatus
+  drain: RaftDrainStatus
+}
+
 export interface BanEntry {
   ip: string
   until: string
@@ -291,6 +348,10 @@ class ApiClient {
 
   async updateAccessMode(channelId: string, mode: string): Promise<{ access_mode: string }> {
     return this.request(`/channels/${channelId}/access-mode`, { method: 'PUT', body: JSON.stringify({ access_mode: mode }) })
+  }
+
+  async getRaftStatus(): Promise<RaftStatus> {
+    return this.request<RaftStatus>('/raft/status')
   }
 
   async listBans(): Promise<BanEntry[]> {

@@ -9,17 +9,22 @@ import (
 	"github.com/webcenter-fr/gohookbridge/internal/repository"
 )
 
-// loadAtRestKeeper loads the at-rest encryption key set. Production/multi-node
-// must supply --at-rest-key-file. A single-node dev deployment with no key file
-// auto-generates one under the Raft directory (with a warning); production
-// records are always encrypted.
+// loadAtRestKeeper loads the at-rest encryption key set. A StatefulSet
+// deployment must supply one shared --at-rest-key-file (including at the
+// initial replica count of 1): a pod-local generated key would make replicated
+// records undecryptable after a scale-up. A local single-node dev deployment
+// with no key file auto-generates one under the Raft directory (with a
+// warning); production records are always encrypted.
 //
 // It returns the storage.Sealer interface (not the concrete *storage.AESGCMKeeper)
 // so the disabled path returns an explicit nil interface rather than a typed nil
 // pointer, which would be non-nil when stored in an interface and defeat the
 // nil-sealer guards in repository.RaftStore.
-func loadAtRestKeeper(keyFile string, replicas int, raftDir string) (storage.Sealer, error) {
+func loadAtRestKeeper(keyFile string, replicas int, requireShared bool, raftDir string) (storage.Sealer, error) {
 	if keyFile == "" {
+		if requireShared {
+			return nil, fmt.Errorf("--at-rest-key-file is required for StatefulSet deployments: every replica must use the same shared KEK")
+		}
 		if replicas > 1 {
 			fmt.Fprintf(os.Stderr, "WARNING: at-rest encryption disabled on a multi-node deployment (set --at-rest-key-file)\n")
 			return nil, nil

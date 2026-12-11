@@ -277,3 +277,29 @@ func TestVerifyIngressScript(t *testing.T) {
 		assert.Assert(t, strings.Contains(string(data), "--public-url"))
 	}
 }
+
+func TestRaftLifecycleHelmValues(t *testing.T) {
+	repos := ImageRepositories{Server: "registry:5000/gohookbridge", Client: "c", Proxy: "p"}
+	rendered, err := RaftLifecycleHelmValues(repos, "dev", "raft-lifecycle", "shared-ca", 60)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal([]byte(rendered), &values); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	server := values["server"].(map[string]any)
+	if server["replicas"] != 3 {
+		t.Fatalf("replicas = %v", server["replicas"])
+	}
+	tls := server["raft"].(map[string]any)["tls"].(map[string]any)
+	if tls["enabled"] != true || tls["pkiMode"] != "shared-ca" || tls["mode"] != "in-band" {
+		t.Fatalf("unexpected TLS values: %+v", tls)
+	}
+	if tls["rotationPeriod"] != "20s" || tls["rotationCheckInterval"] != "1s" {
+		t.Fatalf("rotation values not short: %+v", tls)
+	}
+	if _, err := RaftLifecycleHelmValues(repos, "dev", "c", "bogus", 60); err == nil {
+		t.Fatal("invalid pkiMode must fail")
+	}
+}

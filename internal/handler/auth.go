@@ -2,7 +2,6 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -126,8 +125,7 @@ func APIAuthMethodsHandler(svc *service.Service) http.HandlerFunc {
 				}
 			}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"local_enabled":  localEnabled,
 			"oidc_providers": providers,
 		})
@@ -206,8 +204,7 @@ func APILoginHandler(svc *service.Service, secret [32]byte, banTracker *service.
 		}
 		setSessionCookie(w, encoded, secure)
 
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}
 }
 
@@ -229,7 +226,6 @@ func loginThrottleConfig(ctx context.Context, svc *service.Service) (int, int) {
 func APILogoutHandler(secure bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		clearSessionCookie(w, secure)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}
 }

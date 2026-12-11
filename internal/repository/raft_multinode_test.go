@@ -243,11 +243,20 @@ func TestMultiNode_ScaleDownRemovesExtra(t *testing.T) {
 	leader := joinAll(t, nodes)
 
 	desired := []RaftPeer{{ID: "node-0", Address: nodes[0].addr}}
-	added, updated, removed, err := leader.ReconcileMembership(desired, 5*time.Second)
-	assert.NilError(t, err)
-	assert.Equal(t, len(added), 0)
-	assert.Equal(t, len(updated), 0)
-	assert.Equal(t, len(removed), 2)
+	// Upstream reconciles one committed removal per pass (descending ordinal)
+	// so quorum is preserved; drive it until it settles.
+	totalRemoved := 0
+	for i := 0; i < 5; i++ {
+		added, updated, removed, err := leader.ReconcileMembership(desired, 5*time.Second)
+		assert.NilError(t, err)
+		assert.Equal(t, len(added), 0)
+		assert.Equal(t, len(updated), 0)
+		if len(removed) == 0 {
+			break
+		}
+		totalRemoved += len(removed)
+	}
+	assert.Equal(t, totalRemoved, 2)
 }
 
 func TestMultiNode_TLSClusterReplication(t *testing.T) {

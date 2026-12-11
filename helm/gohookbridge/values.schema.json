@@ -10,7 +10,11 @@
           "properties": {
             "internal": {
               "type": "object",
-              "properties": { "enabled": { "type": "boolean" } }
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
             },
             "oidc": {
               "type": "object",
@@ -20,25 +24,224 @@
                   "items": {
                     "type": "object",
                     "properties": {
-                      "id": { "type": "string" },
-                      "name": { "type": "string" },
-                      "client_id": { "type": "string" },
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "client_id": {
+                        "type": "string"
+                      },
                       "client_secret_ref": {
                         "type": "object",
                         "properties": {
-                          "name": { "type": "string" },
-                          "key": { "type": "string" }
+                          "name": {
+                            "type": "string"
+                          },
+                          "key": {
+                            "type": "string"
+                          }
                         }
                       },
-                      "issuer_url": { "type": "string" },
-                      "scopes": { "type": "array", "items": { "type": "string" } },
-                      "groups_claim": { "type": "string" }
+                      "issuer_url": {
+                        "type": "string"
+                      },
+                      "scopes": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "groups_claim": {
+                        "type": "string"
+                      }
                     }
                   }
                 }
               }
             }
           }
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 15
+        },
+        "raft": {
+          "type": "object",
+          "properties": {
+            "preStopWaitTimeoutSeconds": {
+              "type": "integer",
+              "enum": [
+                0,
+                100
+              ]
+            },
+            "desiredPeerReapAfterSeconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "secretCreateGuard": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "tls": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "in-band",
+                    "manual"
+                  ]
+                },
+                "pkiMode": {
+                  "type": "string",
+                  "enum": [
+                    "self-signed",
+                    "shared-ca"
+                  ]
+                },
+                "caSecret": {
+                  "type": "string"
+                },
+                "nodesSecret": {
+                  "type": "string"
+                },
+                "bootstrapSecret": {
+                  "type": "string"
+                },
+                "validityDays": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "renewalDays": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "caValidity": {
+                  "type": "string"
+                },
+                "safetyMargin": {
+                  "type": "string"
+                },
+                "keyringRotation": {
+                  "type": "boolean"
+                },
+                "keyringRotationGate": {
+                  "type": "string",
+                  "enum": ["off", "staged", "active-dual", "prune"]
+                },
+                "rotationPeriod": {
+                  "type": "string"
+                },
+                "rotationCheckInterval": {
+                  "type": "string"
+                },
+                "reloadPollInterval": {
+                  "type": "string"
+                },
+                "clientAuth": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "encryption": {
+      "type": "object",
+      "properties": {
+        "createSecret": {
+          "type": "boolean"
+        },
+        "existingSecret": {
+          "type": "string"
+        },
+        "publicKey": {
+          "type": "string"
+        },
+        "privateKey": {
+          "type": "string"
+        },
+        "kek": {
+          "type": "object",
+          "properties": {
+            "createSecret": {
+              "type": "boolean"
+            },
+            "secretName": {
+              "type": "string"
+            },
+            "existingSecret": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "dnsPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "kubernetesApiCIDR": {
+          "type": "string"
+        },
+        "kubernetesApiEndpoints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "address",
+              "port"
+            ],
+            "properties": {
+              "address": {
+                "type": "string",
+                "minLength": 1
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              }
+            }
+          }
+        },
+        "serverEgressCIDRs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "edgeNamespaceSelector": {
+          "type": "object"
+        },
+        "edgePodSelector": {
+          "type": "object"
         }
       }
     }

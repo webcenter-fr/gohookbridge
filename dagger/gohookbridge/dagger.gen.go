@@ -283,6 +283,202 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 				}
 			}
 			return (*Gohookbridge).Ci(&parent, ctx, source, version, registry, repositoryName, registryUsername, registryPassword, pushLatest, skipPush, skipK8S, dryRun, channelId, timeout)
+		case "Goreleaser":
+			var parent Gohookbridge
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var source *dagger.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			var version string
+			if inputArgs["version"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
+				}
+			}
+			var ghToken *dagger.Secret
+			if inputArgs["ghToken"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["ghToken"]), &ghToken)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ghToken", err))
+				}
+			}
+			var aurKey *dagger.Secret
+			if inputArgs["aurKey"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["aurKey"]), &aurKey)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg aurKey", err))
+				}
+			}
+			var snapshot bool
+			if inputArgs["snapshot"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["snapshot"]), &snapshot)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg snapshot", err))
+				}
+			}
+			return (*Gohookbridge).Goreleaser(&parent, ctx, source, version, ghToken, aurKey, snapshot)
+		case "PublishHelm":
+			var parent Gohookbridge
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var source *dagger.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			var version string
+			if inputArgs["version"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
+				}
+			}
+			var registry string
+			if inputArgs["registry"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["registry"]), &registry)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg registry", err))
+				}
+			}
+			var chartsRepository string
+			if inputArgs["chartsRepository"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["chartsRepository"]), &chartsRepository)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg chartsRepository", err))
+				}
+			}
+			var registryUsername string
+			if inputArgs["registryUsername"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["registryUsername"]), &registryUsername)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg registryUsername", err))
+				}
+			}
+			var registryPassword *dagger.Secret
+			if inputArgs["registryPassword"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["registryPassword"]), &registryPassword)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg registryPassword", err))
+				}
+			}
+			return (*Gohookbridge).PublishHelm(&parent, ctx, source, version, registry, chartsRepository, registryUsername, registryPassword)
+		case "PublishImage":
+			var parent Gohookbridge
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var source *dagger.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			var version string
+			if inputArgs["version"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
+				}
+			}
+			var registry string
+			if inputArgs["registry"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["registry"]), &registry)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg registry", err))
+				}
+			}
+			var repositoryName string
+			if inputArgs["repositoryName"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["repositoryName"]), &repositoryName)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg repositoryName", err))
+				}
+			}
+			var registryUsername string
+			if inputArgs["registryUsername"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["registryUsername"]), &registryUsername)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg registryUsername", err))
+				}
+			}
+			var registryPassword *dagger.Secret
+			if inputArgs["registryPassword"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["registryPassword"]), &registryPassword)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg registryPassword", err))
+				}
+			}
+			var pushLatest bool
+			if inputArgs["pushLatest"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["pushLatest"]), &pushLatest)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg pushLatest", err))
+				}
+			}
+			var skipPush bool
+			if inputArgs["skipPush"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["skipPush"]), &skipPush)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg skipPush", err))
+				}
+			}
+			return (*Gohookbridge).PublishImage(&parent, ctx, source, version, registry, repositoryName, registryUsername, registryPassword, pushLatest, skipPush)
+		case "RaftLifecycle":
+			var parent Gohookbridge
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var source *dagger.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			var version string
+			if inputArgs["version"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
+				}
+			}
+			var previousVersion string
+			if inputArgs["previousVersion"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["previousVersion"]), &previousVersion)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg previousVersion", err))
+				}
+			}
+			var previousChartVersion string
+			if inputArgs["previousChartVersion"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["previousChartVersion"]), &previousChartVersion)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg previousChartVersion", err))
+				}
+			}
+			var includeUpgrade bool
+			if inputArgs["includeUpgrade"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["includeUpgrade"]), &includeUpgrade)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg includeUpgrade", err))
+				}
+			}
+			return (*Gohookbridge).RaftLifecycle(&parent, ctx, source, version, previousVersion, previousChartVersion, includeUpgrade)
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}

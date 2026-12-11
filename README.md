@@ -197,6 +197,10 @@ per-pod PVCs, and a headless Service. Key values:
 - `server.auth.oidc.providers` — OIDC providers seeded at first boot
   (`client_secret` via `client_secret_ref`)
 - `server.storage.size` — per-pod Raft data PVC size
+- `server.raft.tls.keyringRotationGate` — managed dual-trust migration hold
+  point (`off` by default; `staged` / `active-dual` / `prune` only withhold
+  transitions and never bypass the installation gate; see
+  [docs/raft-operations.md](docs/raft-operations.md))
 - `client.channelURL` / `client.targetURL` — client forwarding source/target
 
 At least one auth provider must remain enabled: setting
@@ -539,7 +543,17 @@ Channels with `access_mode: token` require an access token on `POST /{channel}` 
 | `--raft-tls-dir` | `<raft-dir>/tls` | Directory for Raft TLS material |
 | `--raft-tls-validity` | `8760h` | Validity of the Raft leaf certificate |
 | `--raft-tls-client-auth` | `true` | Require and verify peer client certificates |
-| `--raft-tls-ca-cert` / `--raft-tls-cert` / `--raft-tls-key` | | Manual CA/leaf certificate files |
+| `--raft-tls-pki-mode` | `""` | Empty preserves `shared-ca`; otherwise `shared-ca` or `self-signed` |
+| `--raft-tls-ca-validity` | `262800h` | Managed CA validity (goca caps at 10 years) |
+| `--raft-tls-safety-margin` | `168h` | Leaf re-issue margin; shorter than leaf validity |
+| `--raft-tls-keyring-rotation` | auto | True for managed TLS, false for manual certificates |
+| `--raft-tls-keyring-rotation-gate` | `off` | Operator phase gate: `off`, `staged`, `active-dual`, or `prune`; held phases only withhold transitions (see [docs/raft-operations.md](docs/raft-operations.md)) |
+| `--raft-tls-rotation-period` | `24h` | In-band keyring rotation cadence |
+| `--raft-tls-rotation-check-interval` | `30s` | Rotation due check; no greater than the period |
+| `--raft-tls-reload-poll-interval` | `5s` | Manual PEM hot-reload poll |
+| `--raft-termination-grace-period` | `60s` | Total grace; >=15s, reserves 10s cleanup |
+| `--raft-desired-peer-reap-after` | `0s` | Dead non-desired voter no-contact threshold; `0` = `2 × grace`, positive values must be >= `2 × grace` |
+| `--raft-tls-ca-cert` / `--raft-tls-cert` / `--raft-tls-key` | | Manual CA/leaf certificate files (compatibility mode) |
 | `--bootstrap-config-file` | | Path to bootstrap YAML/JSON config file (read once when FSM is empty) |
 
 #### NATS Flags
@@ -721,22 +735,47 @@ On Kubernetes, prefer DNS discovery over static peer addresses: pass
 advertises its stable pod FQDN; only ordinal 0 bootstraps, and the leader
 reconciles membership as pods scale up/down or restart with a new IP.
 
-Enable mTLS with `--raft-tls-enabled` and `--raft-tls-ca-secret <secret>`.
-Ordinal 0 mints the internal CA and shares it through the Secret; every node
-issues/reuses its own leaf certificate. The Helm chart enables this by default
-and grants the server ServiceAccount `create`/`get` on Secrets, plus `get` on
-its StatefulSet.
+Raft TLS is mandatory for the StatefulSet lifecycle. New Helm installs use a
+managed self-signed CA by default (`server.raft.tls.pkiMode=self-signed`), with
+the CA/keyring/cluster identity stored and sealed in one managed bootstrap
+Secret (`<fullname>-server-raft-keyring`). Kubernetes RBAC cannot name-scope
+`create`, so the server ServiceAccount has namespace-scoped Secret `create`
+plus `get`/`update` restricted to that Secret, and `get` on its StatefulSet;
+there is no wildcard Secret access, `delete`, or `list`. The default-on
+`server.raft.secretCreateGuard` ValidatingAdmissionPolicy and binding restrict
+the create grant to exactly the managed Secret, with all other Secret creates
+by that account denied and audited. Disabling or bypassing the guard reopens
+namespace-wide creation and is not production-supported. Existing
+manual-certificate installs keep working with `mode=manual`/`pkiMode=shared-ca`
+and move to the managed SharedCA through the documented migration. See
+[docs/raft-operations.md](docs/raft-operations.md) for migration, rollback,
+recovery boundaries, and alerts.
 
-Scaling the StatefulSet to one replica is recovered automatically: without
-quorum the survivor cannot commit the removal of the lost voters, so after
-`--raft-leader-wait-timeout` it confirms `spec.replicas == 1` via the
-Kubernetes API and restarts into a forced single-voter configuration
-(`RecoverCluster`, FSM data preserved). Recoveries bump a cluster generation
-stored in the CA Secret; nodes that restart with an older generation clear
-their stale configuration and rejoin, so scaling back up is safe. The join
+A healthy scale-down (including direct 3→1) commits its removals: the live
+desired leader removes each undesired ordinal one at a time, a removed leader
+transfers to a healthy desired survivor, and the survivor keeps its Pod, UID,
+cluster identity, and data without a recovery restart. Single-node recovery is
+reserved for *pre-existing* quorum loss: if the survivor cannot reach a leader
+and `spec.replicas == 1` is confirmed via the Kubernetes API after
+`--raft-leader-wait-timeout`, it restarts into a forced single-voter
+configuration (`RecoverCluster`, FSM data preserved). Recoveries bump a cluster
+generation stored in the CA Secret; nodes that restart with an older generation
+clear their stale configuration and rejoin, so scaling back up is safe. The join
 loop only adds peers whose pod DNS resolves. Multi-replica deployments never
 take this path; a genuine quorum loss with `replicas > 1` still requires
 `--raft-recovery-mode`.
+
+Direct multi-ordinal shrink (3→1, 5→1) is supported with `go-raft v1.1.1`:
+every removed ordinal is undesired, the live desired leader commits each
+removal one at a time, and a removed leader first transfers leadership to a
+healthy desired survivor. Each draining pod is observation-only and exits with
+`scale-down` only after its own retained log proves the removal committed, so
+the surviving pod keeps its UID, the cluster identity, and the replicated data
+without a recovery restart. Stepwise 3→2→1 remains an additional supported
+case. Reaping of dead non-desired servers is also active by default
+(`2 × termination_grace_period`, 120s at 60s); a desired pod that is only
+temporarily unreachable is never reaped. See `docs/raft-operations.md` for the
+lifecycle contract, reaping threshold, and diagnostics.
 
 Health endpoints:
 

@@ -52,6 +52,10 @@ const (
 	helmImage    = "alpine/helm:3.17.2"
 	kubectlImage = "bitnamilegacy/kubectl:1.33"
 	curlImage    = "alpine:3.21"
+	// nodeImage mirrors the Dockerfile's webbuild stage base image; the
+	// lifecycle gate uses it to generate the embedded SPA before compiling
+	// the focused tests (internal/web's go:embed needs the build output).
+	nodeImage = "node:22-alpine"
 )
 
 // Gohookbridge is the Dagger module's main object; its method Ci is the

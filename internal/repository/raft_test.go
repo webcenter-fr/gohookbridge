@@ -448,8 +448,10 @@ func TestRaftStore_CertRenewalLifecycle(t *testing.T) {
 
 		// Pre-mint a leaf that expires within 48h; with a 1h safety margin it is
 		// immediately reusable, but a 7d margin forces re-issue.
+		//nolint:staticcheck // compatibility path under test
 		certPEM, keyPEM, err := pki.IssueOrReuseNodeCert(tlsDir, ca, "renew-node", "gohookbridge-raft", []string{"renew-node", "localhost"}, nil, 48*time.Hour, time.Hour)
 		assert.NilError(t, err)
+		//nolint:staticcheck // compatibility path under test
 		reusedCert, reusedKey, err := pki.IssueOrReuseNodeCert(tlsDir, ca, "renew-node", "gohookbridge-raft", []string{"renew-node", "localhost"}, nil, 48*time.Hour, time.Hour)
 		assert.NilError(t, err)
 		assert.Equal(t, string(certPEM), string(reusedCert), "within the safety margin the leaf must be reused")

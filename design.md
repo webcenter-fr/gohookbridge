@@ -147,11 +147,14 @@ sequenceDiagram
 Multi-node deployments follow a bootstrap saga ported from the reference
 implementation:
 
-1. **Peer discovery** (`raft_discovery.go`) — `NewPeerResolver` selects a
-   `staticPeerResolver` (`--raft-peers`), a `dnsPeerResolver`
-   (`--raft-statefulset-name` + `--raft-headless-service`), or a
-   `singleNodeResolver` (local dev). DNS discovery derives the ordered voter
-   list `<sts>-<i>.<headless>.<ns>.svc.<clusterDomain>`.
+1. **Peer discovery** (`raft_discovery.go` + `internal/server`) — on Kubernetes
+   the server wraps `k8s.DesiredPeerResolver` in `ObservedDesiredPeers`: every
+   read of live `StatefulSet.spec.replicas` is the single membership authority,
+   and an API error is returned to Raft, never interpreted as zero peers.
+   `NewPeerResolver` still provides the static (`--raft-peers`) and single-node
+   local-dev resolvers; static peers combined with StatefulSet discovery are
+   rejected. DNS discovery derives the ordered voter list
+   `<sts>-<i>.<headless>.<ns>.svc.<clusterDomain>`.
 2. **Ordinal-0-only bootstrap** — only the first resolved peer (ordinal 0)
    calls `raft.BootstrapCluster`, seeding **only itself**. Other nodes start
    with an empty configuration and join via the leader's `AddVoter`. Seeding
@@ -176,22 +179,29 @@ implementation:
 8. **mTLS** (`raft_tls.go`) — ordinal 0 mints the internal CA via
    `github.com/disaster37/goca` and shares it through a K8s Secret; each node
    issues/reuses its own leaf cert, re-issuing when the CA or SAN set changes.
-9. **Scale-down to one replica** — a 3-voter configuration cannot commit the
-   removal of two lost voters (no quorum), and the survivor cannot elect
-   itself. When `spec.replicas == 1` is confirmed through the Kubernetes API
-   (RBAC-scoped `get` on the StatefulSet), the watchdog restarts the
-   ordinal-0 pod; startup then calls `raft.RecoverCluster` to force a
-   single-voter configuration, replaying the existing log into the FSM and
-   snapshotting it (config preserved). The join loop only adds peers whose
-   pod FQDN currently resolves, so the deleted voters are not resurrected.
+9. **Scale-down** — every removed ordinal is absent from the live desired set,
+   so the current desired leader commits each removal one at a time. A leader
+   that becomes undesired mid-drain transfers to a healthy desired survivor
+   instead of removing itself, and the departing process only observes its own
+   committed absence (`go-raft v1.1.1`); it never mutates membership. The
+   survivor keeps its UID, the cluster identity, and the replicated data, so a
+   healthy direct 3→1 needs no recovery restart. Single-node recovery remains
+   only for *pre-existing* quorum loss: when the survivor cannot reach a leader
+   and `spec.replicas == 1` is confirmed through the Kubernetes API
+   (RBAC-scoped `get` on the StatefulSet), the watchdog restarts the ordinal-0
+   pod; startup then calls `raft.RecoverCluster` to force it, replaying the
+   existing log into the FSM and snapshotting it (config preserved). The join
+   loop only adds peers whose pod FQDN currently resolves, so deleted voters
+   are not resurrected.
 10. **Generation fencing** — a recovery (single-node collapse or
     `--raft-recovery-mode`) bumps a generation stored in the raft CA Secret.
     A node that starts with an older generation still holds the pre-recovery
     configuration and could form a separate quorum with other stale nodes;
     it clears its Raft state (the FSM is rebuilt by the bootstrap node's
     snapshot) and rejoins through the join loop. Scaling back to 3 therefore
-    re-adds the other voters automatically. Without the explicit scale-down
-    signal, quorum loss still requires `--raft-recovery-mode`.
+    re-adds the other voters automatically. Without an authorized
+    `spec.replicas == 1` collapse, quorum loss still requires
+    `--raft-recovery-mode`.
 
 `NoSnapshotRestoreOnStart` defaults to **false** so Raft restores from the
 latest snapshot on restart (required after log compaction).
@@ -775,12 +785,12 @@ gohookbridge server \
   --raft-leader-wait-timeout 60s \
   --raft-performance-multiplier 5.0 \
   --raft-tls-enabled \
-  --raft-tls-ca-secret gohookbridge-raft-ca \
-  --raft-peers gohookbridge-server-0=gohookbridge-server-0.gohookbridge-server-headless.gohookbridge.svc.cluster.local:6001,... \
+  --raft-tls-ca-secret gohookbridge-server-raft-keyring \
+  --raft-tls-pki-mode self-signed \
+  --raft-tls-keyring-rotation=true \
+  --raft-termination-grace-period 60s \
   --nats-port 4222 \
   --nats-cluster-port 6222 \
-  --nats-routes nats://gohookbridge-server-0.gohookbridge-server-headless.gohookbridge.svc.cluster.local:6222,... \
-  --nats-buffer-ttl 1h \
   --nats-buffer-size 10000 \
   --bootstrap-config-file /etc/gohookbridge/bootstrap.yaml
 ```

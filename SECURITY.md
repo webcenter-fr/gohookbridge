@@ -497,8 +497,13 @@ Secrets.
 - Run Raft transport on private network interfaces only
 - Firewall the Raft port (`--raft-bind-addr`) to cluster nodes only
 - The Raft data directory (`--raft-dir`) contains all configuration including secrets — protect with filesystem permissions (`0700`)
-- In multi-node clusters, prefer DNS discovery (`--raft-statefulset-name` / `--raft-headless-service`) or specify Raft peers via `--raft-peers` on all nodes
+- In multi-node clusters, always set the full StatefulSet discovery tuple (`--raft-statefulset-name` / `--raft-headless-service` / `--raft-namespace`); live `spec.replicas` is authoritative. Static `--raft-peers` is only for non-StatefulSet deployments and is rejected together with StatefulSet discovery.
 - The CA Secret (`--raft-tls-ca-secret`) contains the internal CA private key — restrict access with RBAC and do not export it
+- Managed dual-trust migration is held by `--raft-tls-keyring-rotation-gate` (`off` default). `staged`/`active-dual`/`prune` only withhold a transition; they never bypass the local/remote installation gate. The gate is a StatefulSet argument, so changing it requires a rollout. Never force a phase by editing the managed Secret, keyring JSON, or digest. See [docs/raft-operations.md](docs/raft-operations.md).
+- The migration KEK is not rotated. The new managed CA private key is sealed in `keyring.json`; from ACTIVE_DUAL onward the managed Secret also publishes the active CA key. Protect KEK and managed Secret backups as key material even when an early STAGED copy shows an empty `ca.key`.
+- The adopted migration cluster ID is `sha256(legacy-ca.pem)[:32]` (lowercase hex), reproducible from the public legacy CA so it can be re-derived and audited. Never replace it with a random UUID.
+- Prune is the point of no return for ordinary old-leaf rollback: before it, roll back only to the same go-raft v1.1.2-based build with dual trust retained; after it, roll forward on the managed CA or restore consistent pre-prune PVC/FSM snapshots plus the matching Secret/KEK.
+- Managed dead-server reaping never removes a desired member and never acts on an unavailable/unknown desired read. The no-contact threshold is `--raft-desired-peer-reap-after` (0 = `2 × termination_grace_period`); values below `2 ×` grace are rejected, so a recent watch/API hiccup cannot shorten the safety window.
 
 ## NATS Cluster Security
 
@@ -532,6 +537,7 @@ This section documents the controls added by the `fix/security-audit-remediation
 change set. It supersedes any conflicting statement above.
 
 ### Authorization and identity (F01, F02, F03, F34, F35)
+
 - Authorization is **principal-based**: `RequireAuth` resolves the signed
   session to a stored user and stores it in the request context. Handlers never
   authorize on a display-only username.
@@ -551,6 +557,7 @@ change set. It supersedes any conflicting statement above.
   survives) and multi-record writes are applied in a single Bolt transaction.
 
 ### Configuration and secret handling (F08, F09)
+
 - Update endpoints use pointer-semantics DTOs: a missing field is preserved, an
   explicit zero clears it. Identity/provenance/token/mode fields are never read
   from the body.
@@ -563,6 +570,7 @@ change set. It supersedes any conflicting statement above.
   404 and a missing signature secret into 503.
 
 ### Cryptography (F32)
+
 - Server-side AES-256-GCM binds the channel as AAD
   (`gohookbridge.channel.<id>`); NaCl envelopes are version 2 and seal
   `context || 0x00 || plaintext`. Version 1 (context-free) envelopes remain
@@ -578,6 +586,7 @@ change set. It supersedes any conflicting statement above.
   for decryption. KMS/etcd-level encryption remains an operator/cloud item.
 
 ### Network and peer trust (F05, F06, F07, F13, F14, F18, F28)
+
 - The chart renders a release-scoped `NetworkPolicy` (default-deny + explicit
   allow rules) when `networkPolicy.enabled=true`.
 - Internal ingress is fail-closed: `server.ingress.private=true` requires an
@@ -589,11 +598,31 @@ change set. It supersedes any conflicting statement above.
 - Leader forwarding uses mutual TLS (client cert + CA pool via `go-raft/transport`
   `FileWatcher` + `DynamicTLSProvider`); inbound `X-Gohookbridge-Leader-Forwarded`
   markers are stripped.
-- Multi-node uses **manual pre-provisioned per-node certificates** (offline CA,
-  `scripts/generate-raft-certs.sh` / `rotate-raft-certs.sh`); the shared auto-CA
-  and its namespace-wide Secret write RBAC were removed. The CA private key
-  never enters the cluster. A local self-signed CA remains for single-node/dev
-  only.
+- Multi-node StatefulSets use a **managed in-band CA/keyring** by default
+  (`mode=in-band`; new installs are self-signed, existing upgrades migrate
+  through SharedCA). The managed bootstrap provider must create the Raft Secret
+  on first bootstrap. Kubernetes RBAC cannot name-scope `create`, so the server
+  ServiceAccount has namespace-scoped Secret `create` plus `get`/`update`
+  restricted to `<fullname>-server-raft-keyring`; this is **not** a name-scoped
+  create grant. By default `server.raft.secretCreateGuard.enabled=true`
+  installs a per-release ValidatingAdmissionPolicy and binding. Only that
+  ServiceAccount may create the exact expected Secret in the release namespace,
+  with either upstream's absent labels or the exact chart labels; all other
+  Secret creates by that account are denied and audited. There is no Secret
+  `delete`, `list`, or wildcard verb. Deploying without the guard is not
+  production-supported, and deleting/bypassing it reopens namespace-wide
+  creation. See `docs/raft-operations.md` for the required API/capability check
+  and audit alert.
+  The CA private key and keyring are stored in that Secret; keyring private
+  material is sealed with the shared at-rest KEK, and diagnostics/logs never
+  expose Secret contents, PEM bodies, tokens, or keyring JSON. Manual
+  pre-provisioned certificates remain a compatibility mode
+  (`mode=manual`, `pkiMode=shared-ca`, `keyringRotation=false`); its node/CA
+  Secrets are read-only. See `docs/raft-operations.md` for migration,
+  rollback, and recovery boundaries.
+- **Residual risk.** The server ServiceAccount retains namespace-wide Secret
+  `create`, so deletion, bypass, or explicit disabling of the admission guard
+  reopens arbitrary Secret creation in that namespace.
 - Forwarded headers are honored only from configured `trusted_proxy_cidrs`,
   walking `X-Forwarded-For` right-to-left.
 - All workloads run non-root with `allowPrivilegeEscalation:false`,
@@ -606,8 +635,10 @@ change set. It supersedes any conflicting statement above.
   TTL drops below the `7d` safety margin (`pki.DefaultSafetyMargin`). The
   `FileWatcher` logs `WARN "tls file watcher: certificate expires soon"` on every
   poll tick once `time.Until(NotAfter) < 7d`.
-- **Single-node auto-CA (local or `--raft-tls-ca-secret`).** At startup
-  `pki.IssueOrReuseNodeCert` re-issues the node leaf within the `7d` margin. At
+- **Managed CA/keyring (`--raft-tls-ca-secret`, in-band mode).** The
+  `SecretBootstrapProvider` owns the CA and keyring; rotation is
+  STAGED→ACTIVE_DUAL→prune and the provider publishes recovery bundles after
+  commit. Single-node local development keeps the goca auto-CA path. At
   runtime `keyring.PhasedRotator` performs a Vault-style two-phase rotation of
   the active `shared-ca` and node leaf every `24h`; the CA private key is sealed
   in Raft via `storage.AESGCMKeeper`. A long-running pod therefore never expires.
@@ -624,6 +655,7 @@ change set. It supersedes any conflicting statement above.
   expiry.
 
 ### Sessions, throttling, budgets (F11, F12, F19, F21, F24, F25, F26)
+
 - Sessions carry a `sid` and `auth_epoch`; deleting a user, resetting a
   password, or changing roles bumps the epoch and revokes outstanding sessions.
 - Per-account login throttling is always on (429 after a configurable number of
@@ -640,6 +672,7 @@ change set. It supersedes any conflicting statement above.
   may be restricted with `allowed_endpoints`.
 
 ### Supply chain and artifacts (F04, F15, F16, F17, F23, F27, F29, F30, F31, F33)
+
 - `helm package` excludes secrets/local values/docs via `.helmignore`;
   `.dockerignore`/`.gitignore` exclude local-only configuration.
 - Bootstrap passwords are hashed before replication; the Raft log and snapshots

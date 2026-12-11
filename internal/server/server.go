@@ -6,7 +6,6 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	_ "embed"
 	"encoding/hex"
 	"errors"
@@ -21,11 +20,16 @@ import (
 	"syscall"
 	"time"
 
+	goraft "github.com/disaster37/go-raft"
 	"github.com/disaster37/go-raft/discovery"
+	raftk8s "github.com/disaster37/go-raft/k8s"
+	"github.com/disaster37/go-raft/observ"
 	"github.com/disaster37/go-raft/pki"
 	"github.com/disaster37/go-raft/transport"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/urfave/cli/v2"
 	"github.com/webcenter-fr/gohookbridge/internal/app"
 	"github.com/webcenter-fr/gohookbridge/internal/domain"
@@ -57,6 +61,11 @@ type Server struct {
 	autoCert         bool
 	publicURL        string
 	cancelCtx        context.CancelFunc
+
+	terminationGracePeriod time.Duration
+	preStopWaitTimeout     time.Duration
+	drainRaft              func(context.Context) (goraft.ShutdownMode, error)
+	preStopExpired         prometheus.Counter
 }
 
 // listenerConfig holds the resolved bind addresses for the internal and public
@@ -189,16 +198,29 @@ func NewServer(c *cli.Context) (*Server, error) {
 	explicitPublicURL := c.String("public-url")
 
 	hostname, _ := os.Hostname()
+	raftBindAddr := c.String("raft-bind-addr")
+	raftPort := 0
+	if _, portStr, splitErr := net.SplitHostPort(raftBindAddr); splitErr == nil {
+		if parsed, convErr := strconv.Atoi(portStr); convErr == nil {
+			raftPort = parsed
+		}
+	}
+	namespace := effectiveNamespace(c)
+	statefulSetName := c.String("raft-statefulset-name")
+	headlessService := c.String("raft-headless-service")
+	statefulSetMode := statefulSetName != "" && headlessService != "" && namespace != ""
+
 	discCfg := discovery.Config{
 		NodeID:          c.String("raft-node-id"),
 		AdvertiseAddr:   c.String("raft-advertise-addr"),
-		BindAddr:        c.String("raft-bind-addr"),
+		BindAddr:        raftBindAddr,
 		Peers:           discovery.ParseLegacyPeers(c.StringSlice("raft-peers")),
 		Replicas:        c.Int("raft-replicas"),
-		StatefulSetName: c.String("raft-statefulset-name"),
-		HeadlessService: c.String("raft-headless-service"),
-		Namespace:       effectiveNamespace(c),
+		StatefulSetName: statefulSetName,
+		HeadlessService: headlessService,
+		Namespace:       namespace,
 		ClusterDomain:   c.String("raft-cluster-domain"),
+		RaftPort:        raftPort,
 	}
 	resolver := discovery.NewPeerResolver(&discCfg)
 	advertise, err := discovery.DeriveAdvertiseAddr(&discCfg, hostname)
@@ -210,14 +232,51 @@ func NewServer(c *cli.Context) (*Server, error) {
 	if isMultiNode && !c.Bool("raft-tls-enabled") {
 		log.Printf("WARNING: raft TLS is disabled on a multi-node deployment; Raft traffic (password hashes, session secret, encryption keys) is sent in cleartext (CWE-319/311)")
 	}
+	if statefulSetMode && !c.Bool("raft-tls-enabled") {
+		return nil, errors.New("StatefulSet lifecycle requires --raft-tls-enabled")
+	}
 
 	leaderWaitTimeout := c.Duration("raft-leader-wait-timeout")
+	terminationGrace := c.Duration("raft-termination-grace-period")
+	if terminationGrace <= 0 {
+		terminationGrace = 60 * time.Second
+	}
+	preStopWait := c.Duration("raft-prestop-wait-timeout")
+	pkiMode, err := parsePKIMode(c.String("raft-tls-pki-mode"))
+	if err != nil {
+		return nil, err
+	}
+	if err := validateRaftTimings(terminationGrace, preStopWait, c.Duration("raft-desired-peer-reap-after"),
+		c.Duration("raft-tls-validity"), c.Duration("raft-tls-safety-margin"),
+		c.Duration("raft-tls-ca-validity"), c.Duration("raft-tls-rotation-period"),
+		c.Duration("raft-tls-rotation-check-interval"), c.Duration("raft-tls-reload-poll-interval")); err != nil {
+		return nil, err
+	}
+	var keyringRotation *bool
+	if c.IsSet("raft-tls-keyring-rotation") {
+		value := c.Bool("raft-tls-keyring-rotation")
+		keyringRotation = &value
+	}
+	// Parse (never default) the operator phase so an empty or misspelled value
+	// fails startup instead of silently allowing an irreversible prune.
+	rotationGate, err := repository.ParseRotationGatePhase(c.String("raft-tls-keyring-rotation-gate"))
+	if err != nil {
+		return nil, err
+	}
 
-	// Optional Kubernetes clientset for Secret-based CA bootstrap and
-	// generation fencing.
+	// One clientset, shared by the managed provider, generation store, replica
+	// reader, and desired-peer resolver. StatefulSet lifecycle must fail closed
+	// when it cannot be created instead of silently disabling fencing.
 	var clientset kubernetes.Interface
-	if discCfg.Namespace != "" || c.String("raft-tls-ca-secret") != "" {
-		clientset, _ = newK8sClientset()
+	if statefulSetMode || namespace != "" || c.String("raft-tls-ca-secret") != "" {
+		clientset, err = newK8sClientset()
+		if err != nil {
+			if statefulSetMode {
+				return nil, fmt.Errorf("kubernetes client required for StatefulSet lifecycle: %w", err)
+			}
+			clientset = nil
+			fmt.Fprintf(os.Stderr, "WARNING: Kubernetes client unavailable (%v); optional Secret-based Raft features disabled\n", err)
+		}
 	}
 
 	// Automatic single-node collapse: when the operator scales the StatefulSet
@@ -226,61 +285,112 @@ func NewServer(c *cli.Context) (*Server, error) {
 	// the configuration instead, which is only authorized by an explicit
 	// spec.replicas == 1 on the StatefulSet. Multi-voter deployments are
 	// unaffected and still require --raft-recovery-mode for manual quorum loss.
+	var replicaReader *raftk8s.StatefulSetReplicaReader
 	singleNodeRecovery := false
-	var replicaReader *replicaReaderAdapter
-	if discCfg.StatefulSetName != "" && discCfg.Namespace != "" && c.Int("raft-replicas") > 1 {
-		replicaReader = newStatefulSetReplicaReader(discCfg.Namespace, discCfg.StatefulSetName)
-		if replicas, ok := replicaReader.Replicas(ctx); ok && replicas == 1 {
+	if statefulSetMode {
+		replicaReader = newStatefulSetReplicaReader(clientset, namespace, statefulSetName)
+		if replicaReader == nil {
+			return nil, errors.New("StatefulSet lifecycle requires a Kubernetes clientset for replica reads")
+		}
+		liveReplicas, _, readErr := replicaReader.DesiredState(ctx)
+		if readErr != nil {
+			return nil, fmt.Errorf("read StatefulSet desired replicas: %w", readErr)
+		}
+		if liveReplicas == 1 {
 			singleNodeRecovery = true
-			log.Printf("WARNING: StatefulSet %s/%s has 1 replica; enabling single-node Raft recovery", discCfg.Namespace, discCfg.StatefulSetName)
+			fmt.Fprintf(os.Stderr, "WARNING: StatefulSet %s/%s has 1 replica; enabling single-node Raft recovery authorization\n", namespace, statefulSetName)
+		}
+	} else if namespace != "" && statefulSetName != "" {
+		return nil, errors.New("raft StatefulSet discovery requires statefulset name, headless service, and namespace together")
+	}
+
+	manualTLS := c.String("raft-tls-ca-cert") != "" || c.String("raft-tls-cert") != "" || c.String("raft-tls-key") != ""
+	if manualTLS && rotationGate != repository.RotationGateOff {
+		return nil, fmt.Errorf("--raft-tls-keyring-rotation-gate=%q is incompatible with manual TLS: manual mode requires %q", rotationGate, repository.RotationGateOff)
+	}
+	if statefulSetMode && manualTLS {
+		if err := requireImportedBootstrapSecret(ctx, clientset, namespace, c.String("raft-tls-ca-secret")); err != nil {
+			return nil, err
 		}
 	}
 
-	genFencer := newSoftGenerationFencer(clientset, discCfg.Namespace, c.String("raft-tls-ca-secret"))
+	generationStore := newGenerationStore(clientset, namespace, c.String("raft-tls-ca-secret"))
+	var desiredPeers *repository.ObservedDesiredPeers
+	if statefulSetMode {
+		source := newDesiredPeerResolver(clientset, namespace, statefulSetName, headlessService, c.String("raft-cluster-domain"), raftPort)
+		if source == nil {
+			return nil, errors.New("StatefulSet lifecycle requires a live desired peer source")
+		}
+		desiredPeers = repository.NewObservedDesiredPeers(source)
+	}
 
-	atRestKeeper, err := loadAtRestKeeper(c.String("at-rest-key-file"), c.Int("raft-replicas"), c.String("raft-dir"))
+	atRestKeeper, err := loadAtRestKeeper(c.String("at-rest-key-file"), c.Int("raft-replicas"), statefulSetMode, c.String("raft-dir"))
 	if err != nil {
 		return nil, err
 	}
 
+	registry := prometheus.NewRegistry()
+	raftMetrics := observ.NewPrometheusMetrics(registry)
+	identityWatcher := newClusterIdentityWatcher(registry)
+	preStopExpired := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "gohookbridge_raft_prestop_wait_expired_total",
+		Help: "Number of bounded preStop waits that expired or failed and continued with partial serialization.",
+	})
+	registry.MustRegister(preStopExpired)
+
 	rs, err := repository.NewRaftStore(repository.RaftConfig{
-		Dir:                    c.String("raft-dir"),
-		NodeID:                 c.String("raft-node-id"),
-		BindAddr:               c.String("raft-bind-addr"),
-		AdvertiseAddr:          advertise,
-		Peers:                  c.StringSlice("raft-peers"),
-		BootstrapPath:          c.String("bootstrap-config-file"),
-		Replicas:               c.Int("raft-replicas"),
-		StatefulSetName:        c.String("raft-statefulset-name"),
-		HeadlessService:        c.String("raft-headless-service"),
-		Namespace:              effectiveNamespace(c),
-		ClusterDomain:          c.String("raft-cluster-domain"),
-		RecoveryMode:           c.Bool("raft-recovery-mode"),
-		SingleNodeRecovery:     singleNodeRecovery,
-		NoSnapshotRestore:      c.Bool("raft-no-snapshot-restore"),
-		PerformanceMultiplier:  c.Float64("raft-performance-multiplier"),
-		ApplyTimeout:           10 * time.Second,
-		Resolver:               resolver,
-		TLSEnabled:             c.Bool("raft-tls-enabled"),
-		TLSDir:                 c.String("raft-tls-dir"),
-		TLSValidity:            c.Duration("raft-tls-validity"),
-		TLSCACertPath:          c.String("raft-tls-ca-cert"),
-		TLSCertPath:            c.String("raft-tls-cert"),
-		TLSKeyPath:             c.String("raft-tls-key"),
-		TLSCASecret:            c.String("raft-tls-ca-secret"),
-		TLSCABootstrap:         discovery.ShouldCABootstrap(c.Bool("raft-tls-ca-bootstrap"), isMultiNode, hostname),
-		TLSClientAuth:          c.Bool("raft-tls-client-auth"),
-		TLSClientAuthSet:       true,
-		TLSSecretPollTimeout:   leaderWaitTimeout,
-		GenerationFencer:       genFencer,
-		ReplicaCountAuthorizer: replicaReader,
-		Clientset:              clientset,
-		AtRest:                 atRestKeeper,
+		Dir:                      c.String("raft-dir"),
+		NodeID:                   c.String("raft-node-id"),
+		BindAddr:                 raftBindAddr,
+		AdvertiseAddr:            advertise,
+		Peers:                    c.StringSlice("raft-peers"),
+		BootstrapPath:            c.String("bootstrap-config-file"),
+		Replicas:                 c.Int("raft-replicas"),
+		StatefulSetName:          statefulSetName,
+		HeadlessService:          headlessService,
+		Namespace:                namespace,
+		ClusterDomain:            c.String("raft-cluster-domain"),
+		RecoveryMode:             c.Bool("raft-recovery-mode"),
+		SingleNodeRecovery:       singleNodeRecovery,
+		NoSnapshotRestore:        c.Bool("raft-no-snapshot-restore"),
+		PerformanceMultiplier:    c.Float64("raft-performance-multiplier"),
+		ApplyTimeout:             10 * time.Second,
+		LeaderWaitTimeout:        leaderWaitTimeout,
+		TerminationGracePeriod:   terminationGrace,
+		Resolver:                 resolver,
+		DesiredPeers:             observedDesiredPeers(desiredPeers),
+		TLSEnabled:               c.Bool("raft-tls-enabled"),
+		TLSDir:                   c.String("raft-tls-dir"),
+		PKIMode:                  pkiMode,
+		TLSValidity:              c.Duration("raft-tls-validity"),
+		TLSSafetyMargin:          c.Duration("raft-tls-safety-margin"),
+		CAValidity:               c.Duration("raft-tls-ca-validity"),
+		TLSCACertPath:            c.String("raft-tls-ca-cert"),
+		TLSCertPath:              c.String("raft-tls-cert"),
+		TLSKeyPath:               c.String("raft-tls-key"),
+		TLSCASecret:              c.String("raft-tls-ca-secret"),
+		TLSCABootstrap:           discovery.ShouldCABootstrap(c.Bool("raft-tls-ca-bootstrap"), isMultiNode || statefulSetMode, hostname),
+		TLSClientAuth:            c.Bool("raft-tls-client-auth"),
+		TLSClientAuthSet:         true,
+		TLSSecretPollTimeout:     leaderWaitTimeout,
+		TLSKeyringRotation:       keyringRotation,
+		TLSKeyringRotationGate:   rotationGate,
+		TLSRotationPeriod:        c.Duration("raft-tls-rotation-period"),
+		TLSRotationCheckInterval: c.Duration("raft-tls-rotation-check-interval"),
+		TLSReloadPollInterval:    c.Duration("raft-tls-reload-poll-interval"),
+		GenerationFencer:         generationFencerInterface(generationStore),
+		ReplicaCountAuthorizer:   replicaAuthorizerInterface(replicaReader),
+		Clientset:                clientset,
+		AtRest:                   atRestKeeper,
+		DesiredPeerReapAfter:     c.Duration("raft-desired-peer-reap-after"),
+		Metrics:                  raftMetrics,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init raft store: %w", err)
 	}
+	identityWatcher.bind(rs)
 	startupCtx, cancelStartup := context.WithCancel(context.Background())
+	go identityWatcher.run(startupCtx)
 
 	// Wait for ANY leader (followers must not CrashLoop waiting for self
 	// leadership); go-raft's Node.Start runs the membership join loop itself.
@@ -292,7 +402,7 @@ func NewServer(c *cli.Context) (*Server, error) {
 		return nil, fmt.Errorf("wait for raft leader: %w", err)
 	}
 	if replicaReader != nil && strings.HasSuffix(hostname, "-0") {
-		go watchSingleNodeRecovery(startupCtx, replicaReader, rs, leaderWaitTimeout)
+		go watchSingleNodeRecovery(startupCtx, replicaReader, rs, leaderWaitTimeout, terminateSelf)
 	}
 	if err := rs.WaitForCleanState(leaderCtx); err != nil {
 		cancelStartup()
@@ -317,17 +427,37 @@ func NewServer(c *cli.Context) (*Server, error) {
 		NodeID:          c.String("raft-node-id"),
 		Port:            c.Int("nats-port"),
 		ClusterPort:     c.Int("nats-cluster-port"),
-		Routes:          c.StringSlice("nats-routes"),
 		BufferSize:      c.Int("nats-buffer-size"),
 		BufferBytes:     c.Int("nats-buffer-bytes"),
 		ClusterName:     c.String("nats-cluster-name"),
 		ClusterUsername: c.String("nats-cluster-username"),
 		ClusterPassword: c.String("nats-cluster-password"),
-		DisableCluster:  c.Bool("nats-disable-cluster"),
+		DisableCluster:  false,
 		MaxPayload:      c.Int("nats-max-payload"),
 		MaxPending:      c.Int64("nats-max-pending"),
 		SubQueueDepth:   c.Int("sse-queue-depth"),
 		SubQueueBytes:   c.Int("sse-queue-bytes"),
+	}
+	if statefulSetMode {
+		// Resolve once before startup; the live watcher reconciles afterwards.
+		// An API error here aborts startup rather than deriving "no routes" from
+		// an outage.
+		peers, _, resolveErr := desiredPeers.ResolveDesiredPeers(ctx)
+		if resolveErr != nil {
+			cancelStartup()
+			_ = rs.Shutdown()
+			return nil, fmt.Errorf("resolve desired NATS routes: %w", resolveErr)
+		}
+		routes, routesErr := natsRoutesFromPeers(c.String("raft-node-id"), peers, c.Int("nats-cluster-port"))
+		if routesErr != nil {
+			cancelStartup()
+			_ = rs.Shutdown()
+			return nil, routesErr
+		}
+		natsCfg.Routes = routes
+	} else {
+		natsCfg.Routes = c.StringSlice("nats-routes")
+		natsCfg.DisableCluster = c.Bool("nats-disable-cluster")
 	}
 	// Advertise the pod's stable DNS name (the same host Raft advertises) with
 	// the NATS cluster port so gossiped route INFOs match the DNS-name routes
@@ -350,26 +480,20 @@ func NewServer(c *cli.Context) (*Server, error) {
 			return nil, fmt.Errorf("nats cluster TLS: %w", err)
 		}
 		go watcher.Start(startupCtx)
-		p := watcher.Provider()
-		pool := p.CurrentCertPool()
-		// nats-server/v2 uses ClusterTLS for BOTH inbound accepts and outbound
-		// peer route dials; wiring every hook ensures mutual TLS works in both
-		// directions.
-		natsCfg.ClusterTLS = &tls.Config{
-			MinVersion:           tls.VersionTLS12,
-			ClientAuth:           tls.RequireAndVerifyClientCert,
-			GetCertificate:       p.GetCertificate,
-			GetClientCertificate: p.GetClientCertificate,
-			GetConfigForClient:   p.GetConfigForClient,
-			RootCAs:              pool,
-			ClientCAs:            pool,
-		}
+		natsCfg.ClusterTLS = externalClusterTLSConfig(watcher.Provider())
+	} else if c.Bool("raft-tls-enabled") && rs.TLSProvider() != nil {
+		// Delegate trust to the Raft keyring (SharedCA x509 verification or
+		// upstream self-signed pinning) instead of forking the verifier.
+		natsCfg.ClusterTLS = clusterTLSConfig(rs.TLSProvider())
 	}
 	broker, natsErr := nats.New(natsCfg)
 	if natsErr != nil {
 		cancelStartup()
 		_ = rs.Shutdown()
 		return nil, fmt.Errorf("init nats broker: %w", natsErr)
+	}
+	if statefulSetMode {
+		go watchNATSRoutes(startupCtx, desiredPeers, c.String("raft-node-id"), c.Int("nats-cluster-port"), broker)
 	}
 
 	svc := service.NewService(rs, &brokerTTLNotifier{broker: broker})
@@ -522,12 +646,17 @@ func NewServer(c *cli.Context) (*Server, error) {
 	mainRouter.Post("/api/auth/login", handler.APILoginHandler(svc, sessionSecret, banTrackerInst, loginThrottleInst, cookieSecure))
 	mainRouter.Post("/api/auth/logout", handler.APILogoutHandler(cookieSecure))
 
-	// Leader forwarding: in multi-node TLS the internal listener serves HTTPS
-	// with the per-pod certificate, and followers authenticate to the leader
-	// with the same certificate material (F13).
+	// Leader forwarding: when clustered Raft TLS is enabled the internal
+	// listener serves HTTPS from the Raft provider, and followers authenticate
+	// to the leader with the same dynamic certificate/trust state (F13). A
+	// purely external --tls-cert/--tls-key pair (without Raft TLS) keeps the
+	// pre-existing file-based behavior.
 	forwardScheme := "http"
 	var forwardTLSProvider *transport.DynamicTLSProvider
-	if certFile != "" && certKey != "" && c.String("raft-tls-ca-cert") != "" {
+	if c.Bool("raft-tls-enabled") && rs.TLSProvider() != nil {
+		forwardTLSProvider = rs.TLSProvider()
+		forwardScheme = "https"
+	} else if certFile != "" && certKey != "" && c.String("raft-tls-ca-cert") != "" {
 		watcher, err := transport.NewFileWatcher(certFile, certKey, c.String("raft-tls-ca-cert"), 5*time.Second, pki.DefaultSafetyMargin, false, nil)
 		if err != nil {
 			cancelStartup()
@@ -548,6 +677,9 @@ func NewServer(c *cli.Context) (*Server, error) {
 	apiRouter.Use(handler.MutationOriginValidation(svc))
 	apiRouter.Use(handler.RequireAuthDynamic(svc, sessionSecret, cookieSecure))
 	handler.RegisterAPIHandlers(apiRouter, svc)
+	handler.RegisterRaftStatusHandlers(apiRouter, svc, rs)
+	apiRouter.With(handler.RequirePermission(svc, domain.PermGlobalRead)).
+		Get("/raft/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}).ServeHTTP)
 	// Channel-write-gated operational endpoints (no setup-mode bypass: in setup
 	// mode there is no session, so RequirePermission returns 401).
 	apiRouter.Group(func(r chi.Router) {
@@ -603,23 +735,27 @@ func NewServer(c *cli.Context) (*Server, error) {
 
 	internalHTTPServer := newHTTPServer(cfg.internalAddr, finalRouter)
 	if forwardTLSProvider != nil {
-		internalHTTPServer.TLSConfig = forwardTLSProvider.ServerTLSConfig()
+		internalHTTPServer.TLSConfig = internalHTTPSConfig(forwardTLSProvider)
 	}
 
 	return &Server{
-		repo:             rs,
-		svc:              svc,
-		broker:           broker,
-		rateLimiter:      rateLimiterInst,
-		banTracker:       banTrackerInst,
-		sessionSecret:    sessionSecret,
-		publicURL:        publicURL,
-		certFile:         certFile,
-		certKey:          certKey,
-		autoCert:         autoCert,
-		cancelCtx:        cancelStartup,
-		httpServer:       internalHTTPServer,
-		publicHTTPServer: publicHTTPServer,
+		repo:                   rs,
+		svc:                    svc,
+		broker:                 broker,
+		rateLimiter:            rateLimiterInst,
+		banTracker:             banTrackerInst,
+		sessionSecret:          sessionSecret,
+		publicURL:              publicURL,
+		certFile:               certFile,
+		certKey:                certKey,
+		autoCert:               autoCert,
+		cancelCtx:              cancelStartup,
+		httpServer:             internalHTTPServer,
+		publicHTTPServer:       publicHTTPServer,
+		terminationGracePeriod: terminationGrace,
+		preStopWaitTimeout:     preStopWait,
+		drainRaft:              rs.DrainForShutdown,
+		preStopExpired:         preStopExpired,
 	}, nil
 }
 
@@ -648,14 +784,49 @@ func (s *Server) serve(srv *http.Server) error {
 	}
 }
 
-// Run serves HTTP until ctx is canceled or a signal arrives, then shuts down
-// gracefully (transferring Raft leadership). A bind failure on any listener
-// triggers the same graceful path and is returned as the first error.
+// drainBudget returns the time available for the Raft drain:
+// grace - preStopWait - cleanupReserve. The total grace is at least 15 seconds,
+// at least 5 seconds must remain for the drain, and the only supported wait is
+// 0s (signal-only preStop) or 100s (the evidence-gated H4 helper, which
+// requires exactly 180s total grace and leaves 70s to drain). With a non-zero
+// wait the wait must also cover the higher ordinals' drain budget plus a 10s
+// margin. The highest ordinal uses the same 70s budget and only skips polling.
+func drainBudget(grace, preStopWait time.Duration) (time.Duration, error) {
+	if grace < minTerminationGracePeriod {
+		return 0, fmt.Errorf("termination grace period must be at least %s, got %s", minTerminationGracePeriod, grace)
+	}
+	if preStopWait != preStopNoWait && preStopWait != preStopH4Wait {
+		return 0, fmt.Errorf("preStop wait must be 0s or %s, got %s", preStopH4Wait, preStopWait)
+	}
+	budget := grace - preStopWait - shutdownCleanupReserve
+	if budget < preStopMinDrain {
+		return 0, fmt.Errorf("raft drain budget must be at least %s, got %s", preStopMinDrain, budget)
+	}
+	if preStopWait != preStopNoWait {
+		if grace != preStopH4Grace {
+			return 0, fmt.Errorf("preStop wait %s requires a %s termination grace period, got %s", preStopWait, preStopH4Grace, grace)
+		}
+		if preStopWait < budget+preStopMargin {
+			return 0, fmt.Errorf("preStop wait %s must be at least the higher-ordinal drain (%s) + %s", preStopWait, budget, preStopMargin)
+		}
+	}
+	return budget, nil
+}
+
+// Run serves HTTP until ctx is canceled or a signal arrives, then drains Raft
+// with a bounded budget and shuts the HTTP servers down. A bind failure on any
+// listener triggers the same path and is returned as the first error.
 func (s *Server) Run(ctx context.Context) error {
 	defer func() {
-		s.cancelCtx()
-		_ = s.repo.Shutdown()
-		s.broker.Shutdown()
+		if s.cancelCtx != nil {
+			s.cancelCtx()
+		}
+		if s.repo != nil {
+			_ = s.repo.Shutdown()
+		}
+		if s.broker != nil {
+			s.broker.Shutdown()
+		}
 	}()
 
 	runCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -663,16 +834,31 @@ func (s *Server) Run(ctx context.Context) error {
 
 	servers := s.servers()
 
-	// Graceful leave: on SIGTERM transfer Raft leadership before shutting the
-	// HTTP servers down, so a rolling restart re-elects a leader promptly.
+	// Bounded lifecycle shutdown: drain Raft first (restart transfer or
+	// committed scale-down removal), then spend the reserved window shutting
+	// HTTP down. There is no standalone StepDown, LeaveCluster, or second
+	// membership operation.
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-runCtx.Done()
-		stepDownCtx, cancel := context.WithTimeout(context.WithoutCancel(runCtx), 10*time.Second)
-		defer cancel()
-		if err := s.repo.StepDown(stepDownCtx); err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: raft step down: %v\n", err)
+		fmt.Fprintf(os.Stderr, "shutdown observed; draining raft before HTTP shutdown\n")
+		s.consumePreStopExpiryMarker()
+		budget, budgetErr := drainBudget(s.terminationGracePeriod, s.preStopWaitTimeout)
+		if budgetErr != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: invalid termination grace period: %v\n", budgetErr)
+			budget = preStopMinDrain
 		}
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.WithoutCancel(runCtx), 10*time.Second)
+		drainCtx, cancelDrain := context.WithTimeout(context.WithoutCancel(runCtx), budget)
+		mode, drainErr := s.drainRaft(drainCtx)
+		cancelDrain()
+		if drainErr != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: raft drain (%s): %v\n", mode, drainErr)
+		} else {
+			fmt.Fprintf(os.Stderr, "raft drain completed (mode=%s)\n", mode)
+		}
+
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.WithoutCancel(runCtx), shutdownCleanupReserve)
 		defer cancelShutdown()
 		for _, srv := range servers {
 			_ = srv.Shutdown(shutdownCtx)
@@ -697,6 +883,11 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		stop() // drain the remaining servers gracefully
 	}
+	// Ensure the shutdown path ran (e.g. all listeners returned without an
+	// explicit signal) and wait for drain/HTTP cleanup to finish before the
+	// deferred storage close.
+	stop()
+	<-shutdownDone
 	return serveErr
 }
 
@@ -738,42 +929,85 @@ func applyBootstrapOnce(ctx context.Context, rs *repository.RaftStore, path, nam
 	return nil
 }
 
-// watchSingleNodeRecovery restarts the bootstrap node when the Raft cluster
-// has been leaderless for leaderWaitTimeout while the StatefulSet is scaled to
-// a single replica. A 3-voter cluster whose other two pods were removed cannot
-// elect a leader or commit a membership change; the restart re-enters serve(),
-// which sees spec.replicas == 1 and collapses the configuration to this node
-// via RecoverCluster. The Kubernetes replica count is the authorization: a
-// multi-replica deployment (e.g. two pods temporarily down) never triggers
-// this path.
-func watchSingleNodeRecovery(ctx context.Context, reader *replicaReaderAdapter, rs *repository.RaftStore, leaderWaitTimeout time.Duration) {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
+// raftLeaderView is the subset of the Raft store used by the single-node
+// recovery watcher.
+type raftLeaderView interface {
+	IsLeader() bool
+	LeaderAddress() string
+}
 
-	var leaderlessSince time.Time
+// desiredReplicaReader reads the live StatefulSet replica count.
+type desiredReplicaReader interface {
+	DesiredReplicas(ctx context.Context) (int32, error)
+}
+
+const singleNodeRecoveryPollInterval = 5 * time.Second
+
+// singleNodeRecoveryWatcher restarts the bootstrap node only when the Raft
+// cluster has been leaderless for leaderWaitTimeout while the StatefulSet is
+// scaled to exactly one replica. A 3-voter cluster that already lost quorum
+// (for example two pods gone without a committed removal) cannot elect a
+// leader or commit a membership change; the restart re-enters serve(), which
+// sees spec.replicas == 1 and collapses the configuration to this node via
+// RecoverCluster.
+//
+// A healthy desired scale-down (including direct 3->1) never triggers this:
+// the drain transfers leadership to a desired survivor and the committed
+// removals keep a quorum throughout, so the survivor is leader or has a known
+// leader well before the timeout. The Kubernetes replica count remains the
+// only authorization; a multi-replica deployment or a failed read never
+// triggers it.
+type singleNodeRecoveryWatcher struct {
+	reader            desiredReplicaReader
+	raft              raftLeaderView
+	leaderWaitTimeout time.Duration
+	terminate         func()
+	now               func() time.Time
+	leaderlessSince   time.Time
+}
+
+// poll evaluates one observation window and returns true when it terminated
+// the process. A leader or reachable leader resets the leaderless clock.
+func (w *singleNodeRecoveryWatcher) poll(ctx context.Context) bool {
+	if w.raft.IsLeader() || w.raft.LeaderAddress() != "" {
+		w.leaderlessSince = time.Time{}
+		return false
+	}
+	now := w.now()
+	if w.leaderlessSince.IsZero() {
+		w.leaderlessSince = now
+		return false
+	}
+	if now.Sub(w.leaderlessSince) < w.leaderWaitTimeout {
+		return false
+	}
+	replicas, err := w.reader.DesiredReplicas(ctx)
+	if err != nil || replicas != 1 {
+		return false
+	}
+	log.Printf("WARNING: no Raft leader for %s while the StatefulSet has 1 replica; restarting to force single-node recovery", w.leaderWaitTimeout)
+	w.terminate()
+	return true
+}
+
+func watchSingleNodeRecovery(ctx context.Context, reader desiredReplicaReader, raft raftLeaderView, leaderWaitTimeout time.Duration, terminate func()) {
+	watcher := &singleNodeRecoveryWatcher{
+		reader:            reader,
+		raft:              raft,
+		leaderWaitTimeout: leaderWaitTimeout,
+		terminate:         terminate,
+		now:               time.Now,
+	}
+	ticker := time.NewTicker(singleNodeRecoveryPollInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if rs.IsLeader() || rs.LeaderAddress() != "" {
-				leaderlessSince = time.Time{}
-				continue
+			if watcher.poll(ctx) {
+				return
 			}
-			if leaderlessSince.IsZero() {
-				leaderlessSince = time.Now()
-				continue
-			}
-			if time.Since(leaderlessSince) < leaderWaitTimeout {
-				continue
-			}
-			replicas, ok := reader.Replicas(ctx)
-			if !ok || replicas != 1 {
-				continue
-			}
-			log.Printf("WARNING: no Raft leader for %s while the StatefulSet has 1 replica; restarting to force single-node recovery", leaderWaitTimeout)
-			terminateSelf()
-			return
 		}
 	}
 }

@@ -61,6 +61,9 @@ type Broker struct {
 	subQueueBytes int
 	droppedFanout atomic.Int64
 	lastDropLog   atomic.Int64 // unix nanos of the last throttled drop warning
+
+	routesMu sync.Mutex
+	opts     *server.Options
 }
 
 // Subscriber is one live event queue, bounded by depth (channel capacity) and
@@ -133,6 +136,10 @@ func buildServerOptions(cfg *Config) (*server.Options, error) {
 		Host:       "127.0.0.1",
 		Port:       cfg.Port,
 		Routes:     routes,
+		// The embedded server must not install its own signal handlers:
+		// nats-server exits the process from SIGTERM before Server.Run's Raft
+		// drain can finish. Server.Run is the single process-wide owner.
+		NoSigs: true,
 	}
 	if cfg.MaxPayload > 0 && cfg.MaxPayload <= math.MaxInt32 {
 		opts.MaxPayload = int32(cfg.MaxPayload)
@@ -178,6 +185,7 @@ func New(cfg Config) (*Broker, error) {
 		subs:          make(map[string]map[*Subscriber]struct{}),
 		subQueueDepth: cfg.SubQueueDepth,
 		subQueueBytes: cfg.SubQueueBytes,
+		opts:          opts.Clone(),
 	}
 	if b.subQueueDepth <= 0 {
 		b.subQueueDepth = 100
@@ -227,6 +235,47 @@ func New(cfg Config) (*Broker, error) {
 	}
 
 	return b, nil
+}
+
+// SetRoutes replaces the NATS cluster routes at runtime. All URLs are parsed
+// and validated before anything changes; the current options are cloned so TLS
+// and authentication pointers are preserved, and ReloadOptions is applied only
+// after a successful parse. A failed parse or reload leaves the last good
+// routes untouched. Calls are serialized so concurrent reconciliation cannot
+// interleave.
+func (b *Broker) SetRoutes(routes []string) error {
+	if b == nil || b.ns == nil {
+		return fmt.Errorf("nats broker is not running")
+	}
+
+	b.routesMu.Lock()
+	defer b.routesMu.Unlock()
+
+	if b.opts == nil {
+		return fmt.Errorf("nats options unavailable")
+	}
+	parsed := make([]*url.URL, 0, len(routes))
+	for _, raw := range routes {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("invalid route URL %q: %w", raw, err)
+		}
+		if u.Host == "" || (u.Scheme != "nats" && u.Scheme != "tls") {
+			return fmt.Errorf("invalid route URL %q: expected nats:// or tls:// host:port", raw)
+		}
+		if b.opts.Cluster.Username != "" {
+			u.User = url.UserPassword(b.opts.Cluster.Username, b.opts.Cluster.Password)
+		}
+		parsed = append(parsed, u)
+	}
+
+	next := b.opts.Clone()
+	next.Routes = parsed
+	if err := b.ns.ReloadOptions(next); err != nil {
+		return fmt.Errorf("reload nats routes: %w", err)
+	}
+	b.opts = next
+	return nil
 }
 
 func extractChannel(subject string) string {

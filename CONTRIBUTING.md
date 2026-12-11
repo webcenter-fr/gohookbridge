@@ -132,7 +132,7 @@ The Go backend follows strict clean-architecture dependency direction:
 
 ### Prerequisites
 
-- Go 1.27+
+- Go 1.27.4+
 - Node.js 22+ and npm 10+
 - `make` (GNU Make)
 - `golangci-lint` (`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest`)
@@ -369,25 +369,54 @@ fencing, and single-replica recovery are provided by
   `github.com/disaster37/goca` and shared through a K8s Secret; each node
   issues/reuses its own leaf cert. Requires `k8s.io/client-go` and
   `k8s.io/apimachinery`.
-- **Certificate renewal and rotation** — single-node auto-CA deployments
-  (`--raft-tls-enabled` with no manual paths and no `--raft-tls-ca-secret`)
-  re-issue the node leaf within the `7d` safety margin at startup
-  (`pki.IssueOrReuseNodeCert`) and rotate the active `shared-ca` plus leaf
-  in-process every `24h` (`keyring.PhasedRotator`, CA key sealed in Raft).
-  Multi-node manual certs (`--raft-tls-ca-cert`/`--raft-tls-cert`/`--raft-tls-key`)
-  keep in-band rotation disabled and hot-reload replaced PEM files via
-  `transport.FileWatcher` (`5s` poll, `7d` expiry warning) across Raft, NATS,
-  leader forwarding, and internal HTTPS.
+- **Managed CA/keyring and rotation** — one `SecretBootstrapProvider`
+  (`--raft-tls-ca-secret`) owns the CA, keyring, cluster identity, bootstrap
+  claim, and generation fencing in a single managed Secret. New installs use
+  `pkiMode=self-signed`; existing upgrades use `shared-ca`. Rotation is
+  STAGED→ACTIVE_DUAL→prune (`--raft-tls-rotation-period`,
+  `--raft-tls-rotation-check-interval`), publication is post-commit, and the
+  CA key is sealed in the keyring. Manual certs
+  (`--raft-tls-ca-cert`/`--raft-tls-cert`/`--raft-tls-key`) remain a
+  compatibility mode: SharedCA only, `--raft-tls-keyring-rotation=false`, and
+  hot-reloaded PEM files via `transport.FileWatcher`.
+- **Migration phase gate** — `--raft-tls-keyring-rotation-gate`
+  (`off|staged|active-dual|prune`, default `off`) wraps the upstream
+  installation gate through `NodeOptions.ConfigureRotator`; it can only
+  withhold a transition, never grant one. It is rendered from
+  `server.raft.tls.keyringRotationGate`, so a change is a rollout, not a live
+  reload. Manual mode requires `off`. `internal/repository/rotation_gate.go`
+  holds the composition and is covered by
+  `TestOperatorPhaseGate*`/`TestRotationGateHoldsPhases`; the read-only live
+  verifier is `TestRaftDualTrustPhaseVerifierE2E` (`RAFT_DUAL_TRUST_PHASE=report|staged|active-dual|post-prune`).
+  It asserts client-certificate verdicts only on the mTLS ports (`6001`,
+  `6222`); `3333` requests no client certificate, and the probe caps the
+  client-certificate check at TLS 1.2 because TLS 1.3 defers that verdict
+  until after the client `Finished`.
+- **Termination** — `preStop` sends `SIGTERM` only by default. The process
+  performs a bounded `DrainForShutdown` within
+  `--raft-termination-grace-period` minus 10s of HTTP/cleanup reserve. The
+  optional `--raft-prestop-wait-timeout=100s` (H4, disabled by default) adds a
+  bounded wait for higher-ordinal Pod objects before the signal; it is partial
+  serialization, not a membership guarantee. Ordinary restarts keep the voter
+  set; scale-down is observation-only and waits for the desired leader's
+  committed removal before persisting a tombstone (`go-raft v1.1.1`). There is
+  no `LeaveCluster` or self-removal fallback. Direct multi-ordinal shrink
+  (3→1, 5→1) is supported — a removed leader transfers to a desired survivor —
+  and is the primary lifecycle-gate case; stepwise 3→2→1 is an additional case.
+  Managed dead-server reaping is desired-aware and committed, with a no-contact
+  threshold of `--raft-desired-peer-reap-after` (0 = `2 ×` grace; values below
+  that are rejected), so a temporarily unreachable desired pod is never reaped.
 - **Single-replica recovery and generation fencing** (`internal/server/k8s.go`,
-  `internal/repository/raft.go`) — when the StatefulSet is
-  scaled to 1, the leaderless survivor waits `--raft-leader-wait-timeout`,
-  confirms `spec.replicas == 1` through the K8s API (RBAC-scoped `get`),
-  restarts itself, and forces a single-voter configuration with
-  `raft.RecoverCluster` (FSM preserved). Recoveries bump a generation in the
-  raft CA Secret; returning nodes with an older generation clear their stale
-  Raft state and rejoin. The join loop skips peers whose pod FQDN does not
-  resolve. `replicas > 1` never triggers recovery; manual quorum loss still
-  uses `--raft-recovery-mode`.
+  `internal/repository/raft.go`) — this path is reserved for *pre-existing*
+  quorum loss, never a healthy desired scale-down (which commits its removals
+  from the live leader). Only a leaderless survivor that confirms
+  `spec.replicas == 1` through the K8s API (RBAC-scoped `get`) for
+  `--raft-leader-wait-timeout` restarts itself and forces a single-voter
+  configuration with `raft.RecoverCluster` (FSM preserved). Recoveries bump a
+  generation in the raft CA Secret; returning nodes with an older generation
+  clear their stale Raft state and rejoin. The join loop skips peers whose pod
+  FQDN does not resolve. `replicas > 1` never triggers recovery; manual quorum
+  loss still uses `--raft-recovery-mode`.
 
 New server flags (all optional; single-node local dev needs none):
 
@@ -409,7 +438,18 @@ New server flags (all optional; single-node local dev needs none):
 | `--raft-tls-dir` | `<raft-dir>/tls` | TLS material dir |
 | `--raft-tls-validity` | `8760h` | leaf cert validity |
 | `--raft-tls-client-auth` | `true` | require peer client certs |
-| `--raft-tls-ca-cert` / `--raft-tls-cert` / `--raft-tls-key` | `""` | manual CA/leaf files |
+| `--raft-tls-ca-cert` / `--raft-tls-cert` / `--raft-tls-key` | `""` | manual CA/leaf files (compatibility mode) |
+| `--raft-tls-pki-mode` | `""` | empty = shared-ca; `shared-ca` or `self-signed` |
+| `--raft-tls-ca-validity` | `262800h` | managed CA validity (goca caps at 10 years) |
+| `--raft-tls-safety-margin` | `168h` | leaf re-issue margin, shorter than leaf validity |
+| `--raft-tls-keyring-rotation` | auto | true for managed, false for manual certs |
+| `--raft-tls-keyring-rotation-gate` | `off` | migration hold point (`off`/`staged`/`active-dual`/`prune`); only withholds transitions |
+| `--raft-tls-rotation-period` | `24h` | in-band rotation cadence |
+| `--raft-tls-rotation-check-interval` | `30s` | rotation due check, ≤ period |
+| `--raft-tls-reload-poll-interval` | `5s` | manual PEM hot-reload poll |
+| `--raft-termination-grace-period` | `60s` | total grace; ≥15s, reserves 10s cleanup |
+| `--raft-prestop-wait-timeout` | `0s` | bounded preStop wait; only `0s` or `100s` (100s requires 180s grace) |
+| `--raft-desired-peer-reap-after` | `0s` | dead non-desired voter no-contact threshold; `0` = `2 × grace`, positive values must be ≥ `2 × grace` |
 
 ### Adding a new CLI flag
 
@@ -503,6 +543,19 @@ make test
 
 make test-integration
 # black-box end-to-end test: go test -tags integration ./tests/integration/...
+```
+
+Focused HA regressions (required alongside the integration suite):
+
+```shell
+go test -race ./internal/repository ./internal/server ./pkg/nats
+```
+
+Canonical lifecycle gate (Dagger + pinned k3s; not a replacement for local
+tests and never simulated when infrastructure is unavailable):
+
+```shell
+make test-raft-lifecycle
 ```
 
 Frontend tests use Vitest with `@nuxt/test-utils` (`mountSuspended`) and live in `web/tests/`. Run them alone with `make web-test` (or `cd web && npm test`).
@@ -700,6 +753,7 @@ These conventions were introduced by the `fix/security-audit-remediation` change
 set. Follow them for any new route, DTO, or persisted field.
 
 ### Authorization
+
 - Authorize on the **resolved principal** (`handler.GetPrincipalFromContext` /
   `service.ResolvePrincipal`), never on the display-only username. OIDC binds to
   `(provider, issuer, subject)`; do not add email or `oidc_subjects` fallbacks.
@@ -708,6 +762,7 @@ set. Follow them for any new route, DTO, or persisted field.
 - Granting roles goes through `CanAssignRoles`; there is no ad-hoc role check.
 
 ### Request/response DTOs
+
 - Update handlers use pointer-semantics structs in `internal/handler/dto.go`
   (`nil` = preserve, explicit zero = clear). Never decode directly into a domain
   entity for updates.
@@ -718,6 +773,7 @@ set. Follow them for any new route, DTO, or persisted field.
   pages/tests in the same PR (backend and frontend ship in lockstep).
 
 ### Fail-closed policy
+
 - Repository reads must return unmarshal errors, not silent defaults. Service
   resolvers must propagate non-`ErrNotFound` errors; `require_known_channels`
   maps unknown channels to 404.
@@ -726,6 +782,7 @@ set. Follow them for any new route, DTO, or persisted field.
   an error, never a plaintext publish.
 
 ### At-rest encryption
+
 - Sensitive fields listed in `SECURITY.md` are sealed by `go-raft/storage.AESGCMKeeper`
   (`repository.RaftStore.sealer`, AAD `gohookbridge.at-rest.v1`) before
   persistence and opened on read. Add new sensitive fields to
@@ -734,6 +791,7 @@ set. Follow them for any new route, DTO, or persisted field.
   values.
 
 ### Packaging and supply chain
+
 - Update `.helmignore`, `.dockerignore`, and `.gitignore` when adding files that
   must not be packaged (local values, secrets, docs).
 - CI gates live in `.github/workflows/audit.yml`; scripts are

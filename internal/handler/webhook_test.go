@@ -113,7 +113,8 @@ func TestHandleWebhookPost(t *testing.T) {
 			"event": "test",
 			"data":  "value",
 		}
-		payloadBytes, _ := json.Marshal(payload)
+		payloadBytes, err := json.Marshal(payload)
+		assert.NilError(t, err)
 		req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/webhook/test-channel", bytes.NewReader(payloadBytes))
 		req.Header.Set("Content-Type", contentType)
 		req.Header.Set("X-Event-Type", "test-event")
@@ -276,7 +277,8 @@ func TestHandleWebhookPostWithNATS(t *testing.T) {
 		assert.Equal(t, 0, len(historical))
 
 		payload := map[string]any{"event": "nats-test"}
-		payloadBytes, _ := json.Marshal(payload)
+		payloadBytes, err := json.Marshal(payload)
+		assert.NilError(t, err)
 		req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/webhook/nats-test", bytes.NewReader(payloadBytes))
 		req.Header.Set("Content-Type", contentType)
 
@@ -306,7 +308,8 @@ func TestHandleWebhookPostWithNATS(t *testing.T) {
 
 	t.Run("NATS publish error path prints to stderr", func(t *testing.T) {
 		payload := map[string]any{"event": "test"}
-		payloadBytes, _ := json.Marshal(payload)
+		payloadBytes, err := json.Marshal(payload)
+		assert.NilError(t, err)
 		req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/webhook/nats-test", bytes.NewReader(payloadBytes))
 		req.Header.Set("Content-Type", contentType)
 

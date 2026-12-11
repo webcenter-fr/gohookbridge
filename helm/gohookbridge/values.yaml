@@ -29,29 +29,69 @@ server:
     leaderWaitTimeout: "60s"
     # Scale Raft election/heartbeat/lease timeouts (flag default stays 1.0).
     performanceMultiplier: 5.0
+    # Bound the preStop ordinal-serializing wait. Only 0 (signal-only preStop)
+    # and 100 (the evidence-gated H4 helper) are accepted; 100 requires
+    # terminationGracePeriodSeconds=180 so the split is 100s wait + 70s drain +
+    # 10s cleanup and preStopWait >= drainBudget + 10s.
+    preStopWaitTimeoutSeconds: 0
+    # Minimum no-contact age before a dead, non-desired voter is reaped.
+    # 0 derives the go-raft default of 2x terminationGracePeriodSeconds
+    # (120s at the default 60s grace). Positive values below 2x grace fail
+    # the render; a desired pod that is only temporarily unreachable is never
+    # reaped because reaping only targets committed, non-desired servers.
+    desiredPeerReapAfterSeconds: 0
+    # Restrict the namespace-wide Secret create grant to the exact managed
+    # bootstrap Secret through a per-release ValidatingAdmissionPolicy and
+    # binding. Disabling this is not production-supported.
+    secretCreateGuard:
+      enabled: true
     # Clear stale Raft state and bootstrap a fresh cluster. Manual
-    # quorum-loss recovery only; leave false for steady state. An explicit
-    # scale-down to one replica is recovered automatically (RecoverCluster,
-    # keyed off the StatefulSet's spec.replicas) and does not need this.
+    # quorum-loss recovery only; leave false for steady state. A healthy
+    # desired scale-down (including direct 3->1) commits the removals and
+    # does not need this; recovery remains for pre-existing quorum loss.
     recoveryMode: false
     tls:
-      # mTLS for the Raft transport, NATS cluster routes, and leader forwarding
-      # (multi-node default). Production multi-node uses pre-provisioned
-      # per-node certificates created by scripts/generate-raft-certs.sh — the
-      # shared auto-CA was removed.
+      # mTLS for the Raft transport, NATS cluster routes, and leader forwarding.
+      # StatefulSet lifecycle REQUIRES TLS: plaintext StatefulSets are not
+      # supported.
       enabled: true
-      # Name of the pre-created CA Secret (ca.crt only; public). Empty defaults
-      # to "<fullname>-server-tls-ca".
+      # in-band: the managed Secret bootstrap provider owns CA/keyring material
+      #          and (optionally) in-band rotation.
+      # manual:  pre-provisioned per-pod certificates created by
+      #          scripts/generate-raft-certs.sh (compatibility mode).
+      mode: in-band
+      # self-signed for new installs; existing upgrades must explicitly pin
+      # shared-ca before rolling.
+      pkiMode: self-signed
+      # Manual public CA Secret (ca.crt only). Used only with mode=manual.
       caSecret: ""
-      # Name of the pre-created node-set Secret containing ca.crt plus
-      # "<ordinal>.crt"/"<ordinal>.key". Empty defaults to
-      # "<fullname>-server-tls-nodes". Each pod projects only its own files via
-      # subPathExpr. See .opencode/plans §3.3.5 (open decision A).
+      # Manual per-pod PEM Secret (ca.crt + <ordinal>.crt/.key). Used only with
+      # mode=manual.
       nodesSecret: ""
-      # Informational: certificate validity/renewal windows used by the
+      # Managed bootstrap/keyring Secret written by the server. Empty defaults
+      # to "<fullname>-server-raft-keyring".
+      bootstrapSecret: ""
+      # Informational: certificate validity/renewal windows used by the manual
       # generator and rotation script.
       validityDays: 365
       renewalDays: 30
+      # Managed CA validity (goca clamps the effective lifetime to 3650 days).
+      caValidity: "262800h"
+      # Re-issue the leaf this long before expiry; must be shorter than
+      # --raft-tls-validity.
+      safetyMargin: "168h"
+      # In-band keyring rotation. Migration values MUST pin false explicitly;
+      # manual mode always renders false.
+      keyringRotation: true
+      # Operator approval gate for in-band rotation: off | staged | active-dual
+      # | prune. It wraps (never replaces) the installation gate and can only
+      # withhold transitions: staged holds before activation, active-dual holds
+      # before prune, prune allows both, off is normal operation. Manual mode
+      # always renders off. A change requires a StatefulSet rollout.
+      keyringRotationGate: "off"
+      rotationPeriod: "24h"
+      rotationCheckInterval: "30s"
+      reloadPollInterval: "5s"
       # Require and verify peer client certificates.
       clientAuth: true
   nats:
@@ -118,8 +158,9 @@ server:
   service:
     type: ClusterIP
     port: 3333
-  # Pod termination grace period: allows the server to transfer Raft
-  # leadership before exiting.
+  # Pod termination grace period. The application reserves 10s for HTTP/process
+  # cleanup and drains Raft within the remainder; the value is rendered both as
+  # the kubelet grace period and as --raft-termination-grace-period.
   terminationGracePeriodSeconds: 60
   # PodDisruptionBudget keeps a quorum floor during voluntary disruptions.
   # Rendered only when replicas > 1 (a minAvailable of 2 with a single replica
@@ -170,21 +211,53 @@ encryption:
   publicKey: ""
   privateKey: ""
   existingSecret: ""
-  # kek.existingSecret names a pre-created Secret holding the at-rest key file
-  # (key.json) mounted at /etc/gohookbridge/kek and passed via
-  # --at-rest-key-file. Empty disables at-rest encryption configuration.
+  # Shared at-rest KEK for every StatefulSet replica (including the initial
+  # replica 1). One shared key is mandatory so a scale-up cannot produce
+  # undecryptable replicated records. The chart generates and preserves a
+  # stable Secret by default; existingSecret wins when set.
   kek:
-    existingSecret: ""
+    createSecret: true
+    secretName: ""                # default <fullname>-at-rest
+    existingSecret: ""            # wins over createSecret when set
     key: key.json
 
 # NetworkPolicy: default-deny ingress for the release's pods with explicit
 # allow rules. Requires a CNI that enforces NetworkPolicy. Disabled by default
 # so the render stays compatible with clusters that do not support it (F05).
+# When enabled, the server gets a complete egress allow-list: DNS, the
+# Kubernetes API (TCP 443), and its server peers (Raft, NATS cluster, leader
+# forwarding). Every other destination is denied unless it is opted in through
+# serverEgressCIDRs. Server policies select the pre-existing {name, component}
+# pair rather than instance so an upgrade from chart 0.1.0 (whose pods carry no
+# instance label) keeps old and new peers connected during the rollout; two
+# releases of this chart in one namespace would cross-allow server traffic.
 networkPolicy:
   enabled: false
   # DNS egress is always allowed when enabled.
   dnsPort: 53
-  # CIDRs the server may reach for OIDC discovery/token and webhook targets.
+  # Kubernetes API egress endpoints used by the server at startup and runtime
+  # (live desired peers, managed bootstrap Secret, generation fencing,
+  # diagnostics, and the preStop Pod observer). Each entry is one literal host
+  # address and one TCP port; IPv4 renders /32 and IPv6 /128, and entries are
+  # deduplicated and sorted.
+  #
+  # When empty, the chart performs BOTH lookups: the default/kubernetes Service
+  # ClusterIPs with their Service TCP ports, and the EndpointSlice addresses
+  # selected by kubernetes.io/service-name=kubernetes with the EndpointSlice TCP
+  # ports. Both are required because CNIs such as kube-router evaluate egress
+  # after DNAT: the Service ClusterIP alone is ineffective. Offline renders
+  # (helm template, Argo CD, helm install --dry-run=client) have no lookup
+  # result, so set the complete frontend+backend list here or the render FAILS
+  # CLOSED. A non-empty list is the complete rule set and disables lookup; it
+  # never widens to 0.0.0.0/0 or a service/network CIDR.
+  kubernetesApiEndpoints: []
+  # - address: 10.43.0.1
+  #   port: 443
+  # - address: 192.168.0.1
+  #   port: 6443
+  # Additional external CIDRs the server may reach on all ports: OIDC
+  # discovery/JWKS/token/userinfo and any other outbound integration. These
+  # are operator-provided and never opened by default.
   serverEgressCIDRs: []
   # Namespace/pod selectors for the public/internal edge controllers.
   edgeNamespaceSelector: {}

@@ -189,7 +189,11 @@ func RetReadyz(rs httpext.ReadinessChecker) http.HandlerFunc {
 		if code == http.StatusOK {
 			status = "ready"
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
+		if err := json.NewEncoder(w).Encode(map[string]string{"status": status}); err != nil {
+			// The status line is already committed; a failed body write only
+			// means the probe client is gone.
+			fmt.Fprintf(os.Stderr, "WARNING: encode readyz response: %v\n", err)
+		}
 	}
 }
 
@@ -204,6 +208,10 @@ func RetStartup(rs httpext.ReadinessChecker) http.HandlerFunc {
 		if code == http.StatusOK {
 			status = "started"
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
+		if err := json.NewEncoder(w).Encode(map[string]string{"status": status}); err != nil {
+			// The status line is already committed; a failed body write only
+			// means the probe client is gone.
+			fmt.Fprintf(os.Stderr, "WARNING: encode startup response: %v\n", err)
+		}
 	}
 }
